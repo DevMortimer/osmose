@@ -12,7 +12,7 @@
     "bad_lines": 0
   },
   "sources": {
-    "pi": {
+    "agent_a": {
       "sessions_total": 3030,
       "sessions_real": 3027,
       "sessions_empty": 3,
@@ -136,7 +136,7 @@
         "sessions_ended_on_read_only_pct": 0.5286
       }
     },
-    "claude": {
+    "agent_b": {
       "sessions_total": 2396,
       "sessions_real": 2390,
       "sessions_empty": 6,

@@ -114,7 +114,7 @@ def test_receipts_back_the_readme_headlines():
 
 def test_horizon_receipt_backs_the_readme_table():
     raw = (ROOT / "benchmarks" / "agent_horizon_telemetry.json").read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == "ac591dc720534a5a698b320b569442486b2fc1eb62477cfa6c914eaa09d0bc4a"
+    assert hashlib.sha256(raw).hexdigest() == "b06a114eef465317582c15e97022723d16c8b27edff8d4fe4c1df8804228fd09"
     summary = json.loads(raw)
 
     def leaves(v):
