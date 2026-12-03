@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -21,6 +22,7 @@ from .streamer import (
     OsmoseStreamer,
     adapt_hf_model,
     apply_rope_bshd,
+    dequantize_4bit_weight,
     detect_flash_backend,
     linear_col_slice,
     rope_cos_sin_tile,
@@ -148,20 +150,28 @@ def tiled_attn_forward(la: LayerAdapter, rotary_emb: nn.Module, x: torch.Tensor,
 
     if not la.requires_full_o_buffer:
         # o_proj is linear in its input columns, so each head chunk adds its share straight into the residual.
-        y = x.clone()
-        first = True
-        for kv in range(la.num_kv_heads):
-            k, v = _kv_full(la, rotary_emb, x, tile, slice(kv, kv + 1))
-            for h0 in range(kv * group, (kv + 1) * group, q_step):
-                h1 = h0 + q_step
-                o = _attend(la, _q_chunk(la, rotary_emb, x, h0, h1, tile), k, v, backend)
-                for s in range(0, S, tile):
-                    e = min(s + tile, S)
-                    y[:, s:e, :] += linear_col_slice(la.attn.o_proj, o[:, s:e].reshape(B, e - s, q_step * D), h0 * D, h1 * D, add_bias=first)
-                first = False
-                del o
-            del k, v
-        return y
+        # For 4-bit QLoRA layers, dequantize o_proj once per layer into a small transient dense weight and free it right after.
+        o_weight = dequantize_4bit_weight(la.attn.o_proj, dtype=x.dtype)
+        try:
+            y = x.clone()
+            first = True
+            for kv in range(la.num_kv_heads):
+                k, v = _kv_full(la, rotary_emb, x, tile, slice(kv, kv + 1))
+                for h0 in range(kv * group, (kv + 1) * group, q_step):
+                    h1 = h0 + q_step
+                    o = _attend(la, _q_chunk(la, rotary_emb, x, h0, h1, tile), k, v, backend)
+                    for s in range(0, S, tile):
+                        e = min(s + tile, S)
+                        y[:, s:e, :] += linear_col_slice(
+                            la.attn.o_proj, o[:, s:e].reshape(B, e - s, q_step * D),
+                            h0 * D, h1 * D, add_bias=first, base_weight=o_weight,
+                        )
+                    first = False
+                    del o
+                del k, v
+            return y
+        finally:
+            del o_weight
 
     k_all, v_all = _kv_full(la, rotary_emb, x, tile)
     o_all = torch.empty((B, S, la.num_heads, D), device=x.device, dtype=x.dtype)
@@ -187,11 +197,14 @@ def tiled_layer_backward_inplace(
     q_heads_per_chunk: int,
     backend: str,
     prefetch_cb=None,
+    *,
+    reuse_dy_for_prefetch: bool = False,
 ) -> torch.Tensor:
-    """Backward of one decoder layer given its input x and output grad dy; overwrites dy with dx.
+    """Backward of one decoder layer given its input x and output grad dy; returns dx.
 
     prefetch_cb starts the next layer's host-to-GPU copy at the point where this layer's scratch memory is freed, so the
-    copy runs under the remaining compute.
+    copy runs under the remaining compute. When reuse_dy_for_prefetch is True, the dead dy buffer is handed to
+    prefetch_cb(dy) as the H2D destination so peak GPU memory never holds a fourth full-length activation.
     """
     B, S, _ = x.shape
     D, group = la.head_dim, la.num_heads // la.num_kv_heads
@@ -203,45 +216,53 @@ def tiled_layer_backward_inplace(
         dy = tiled_mlp_backward_inplace(la, x_mid, dy, tile)
         del x_mid
         dx = dy.clone()
-        first = True
-        for kv in range(la.num_kv_heads):
-            k, v = _kv_full(la, rotary_emb, x, tile, slice(kv, kv + 1))
-            k_leaf, v_leaf = k.requires_grad_(True), v.requires_grad_(True)
-            for h0 in range(kv * group, (kv + 1) * group, q_step):
-                h1 = h0 + q_step
-                c0, c1 = h0 * D, h1 * D
-                q_leaf = _q_chunk(la, rotary_emb, x, h0, h1, tile).requires_grad_(True)
-                with torch.enable_grad():
-                    o = _attend(la, q_leaf, k_leaf, v_leaf, backend)
-                do = torch.empty_like(o)
-                for s in range(0, S, tile):
-                    e = min(s + tile, S)
-                    os_leaf = o[:, s:e].detach().reshape(B, e - s, q_step * D).requires_grad_(True)
+        o_weight = dequantize_4bit_weight(la.attn.o_proj, dtype=x.dtype)
+        try:
+            first = True
+            for kv in range(la.num_kv_heads):
+                k, v = _kv_full(la, rotary_emb, x, tile, slice(kv, kv + 1))
+                k_leaf, v_leaf = k.requires_grad_(True), v.requires_grad_(True)
+                for h0 in range(kv * group, (kv + 1) * group, q_step):
+                    h1 = h0 + q_step
+                    c0, c1 = h0 * D, h1 * D
+                    q_leaf = _q_chunk(la, rotary_emb, x, h0, h1, tile).requires_grad_(True)
                     with torch.enable_grad():
-                        proj = linear_col_slice(la.attn.o_proj, os_leaf, c0, c1, add_bias=first)
-                    torch.autograd.backward(proj, dy[:, s:e, :].detach())
-                    do[:, s:e] = os_leaf.grad.view(B, e - s, q_step, D)
-                first = False
-                torch.autograd.backward(o, do)
-                del o, do
-                dq = q_leaf.grad
-                del q_leaf
+                        o = _attend(la, q_leaf, k_leaf, v_leaf, backend)
+                    do = torch.empty_like(o)
+                    for s in range(0, S, tile):
+                        e = min(s + tile, S)
+                        os_leaf = o[:, s:e].detach().reshape(B, e - s, q_step * D).requires_grad_(True)
+                        with torch.enable_grad():
+                            proj = linear_col_slice(la.attn.o_proj, os_leaf, c0, c1, add_bias=first, base_weight=o_weight)
+                        torch.autograd.backward(proj, dy[:, s:e, :].detach())
+                        do[:, s:e] = os_leaf.grad.view(B, e - s, q_step, D)
+                    first = False
+                    torch.autograd.backward(o, do)
+                    del o, do
+                    dq = q_leaf.grad
+                    del q_leaf
+                    for s in range(0, S, tile):
+                        e = min(s + tile, S)
+                        _backprop_rows(x, s, e, lambda xs, s=s: _project_q(la, rotary_emb, xs, s)[:, :, h0:h1, :], dq[:, s:e], dx)
+                    del dq
+                if kv == la.num_kv_heads - 1:
+                    o_weight = None
+                    if prefetch_cb is not None:
+                        prefetch_cb(dy) if reuse_dy_for_prefetch else prefetch_cb()
+                dk, dv = k_leaf.grad, v_leaf.grad
+                del k_leaf, v_leaf
                 for s in range(0, S, tile):
                     e = min(s + tile, S)
-                    _backprop_rows(x, s, e, lambda xs, s=s: _project_q(la, rotary_emb, xs, s)[:, :, h0:h1, :], dq[:, s:e], dx)
-                del dq
-            if kv == la.num_kv_heads - 1 and prefetch_cb is not None:
-                prefetch_cb()
-            dk, dv = k_leaf.grad, v_leaf.grad
-            del k_leaf, v_leaf
-            for s in range(0, S, tile):
-                e = min(s + tile, S)
-                _backprop_rows(
-                    x, s, e,
-                    lambda xs, s=s: [t[:, :, kv : kv + 1, :] for t in _project_kv(la, rotary_emb, xs, s)],
-                    [dk[:, s:e], dv[:, s:e]], dx,
-                )
-            del dk, dv
+                    _backprop_rows(
+                        x, s, e,
+                        lambda xs, s=s: [t[:, :, kv : kv + 1, :] for t in _project_kv(la, rotary_emb, xs, s)],
+                        [dk[:, s:e], dv[:, s:e]], dx,
+                    )
+                del dk, dv
+        finally:
+            del o_weight
+        if reuse_dy_for_prefetch:
+            return dx
         dy.copy_(dx)
         return dy
 
@@ -277,7 +298,7 @@ def tiled_layer_backward_inplace(
         for ci, (h0, h1, _, _) in enumerate(chunks):
             do_chunks[ci][:, s:e] = do_tile[:, :, h0:h1, :]
     if prefetch_cb is not None:
-        prefetch_cb()
+        prefetch_cb(dy) if reuse_dy_for_prefetch else prefetch_cb()
 
     for ci in range(len(chunks)):
         h0, h1, q_leaf, o = chunks[ci]
@@ -298,6 +319,8 @@ def tiled_layer_backward_inplace(
         e = min(s + tile, S)
         _backprop_rows(x, s, e, lambda xs, s=s: list(_project_kv(la, rotary_emb, xs, s)), [dk[:, s:e], dv[:, s:e]], dx)
     del dk, dv
+    if reuse_dy_for_prefetch:
+        return dx
     dy.copy_(dx)
     return dy
 
@@ -328,6 +351,15 @@ def tiled_lm_head_loss_backward(adapter: ModelAdapter, x_last: torch.Tensor, lab
     return total * inv_valid, dx
 
 
+def _mod_device(mod: nn.Module) -> torch.device | None:
+    p = next(mod.parameters(), None)
+    return p.device if p is not None else None
+
+
+def _is_frozen(mod: nn.Module) -> bool:
+    return not any(p.requires_grad for p in mod.parameters())
+
+
 @dataclass
 class StepMetrics:
     loss: float
@@ -341,6 +373,9 @@ class StepMetrics:
     stall_ms: float
     overlap_efficiency: float
     attn_backend: str
+    nvme_file_gib: float = 0.0
+    nvme_write_ms: float = 0.0
+    nvme_read_ms: float = 0.0
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -356,6 +391,8 @@ def run_tiled_streamed_fwd_bwd(
     q_heads_per_chunk: int = 8,
     checkpoint_stride: int = 4,
     attn_backend: str | None = None,
+    nvme_dir: str | Path | None = None,
+    offload_io_weights: bool = False,
 ) -> StepMetrics:
     """One exact forward and backward over (input_ids, labels), accumulating into each trainable parameter's .grad."""
     adapter = adapt_hf_model(model)
@@ -366,22 +403,42 @@ def run_tiled_streamed_fwd_bwd(
         torch.cuda.synchronize(device)
     t0 = time.perf_counter()
 
-    with torch.no_grad():
-        first = adapter.embed_tokens(input_ids[:, : min(S, tile_size)])
-        dtype = first.dtype
-        x = torch.empty((B, S, adapter.hidden_size), device=device, dtype=dtype)
-        x[:, : first.shape[1], :] = first
-        del first
-        for s in range(tile_size, S, tile_size):
-            x[:, s : min(s + tile_size, S), :] = adapter.embed_tokens(input_ids[:, s : min(s + tile_size, S)])
+    moved_io: list[tuple[nn.Module, torch.device]] = []
+    lm_head_offloaded = False
+    if offload_io_weights and device.type == "cuda":
+        emb_dev = _mod_device(adapter.embed_tokens)
+        if emb_dev is not None and emb_dev.type == "cuda" and _is_frozen(adapter.embed_tokens):
+            adapter.embed_tokens.to("cpu")
+            moved_io.append((adapter.embed_tokens, emb_dev))
+        lm_dev = _mod_device(adapter.lm_head)
+        if lm_dev is not None and lm_dev.type == "cuda" and _is_frozen(adapter.lm_head):
+            adapter.lm_head.to("cpu")
+            moved_io.append((adapter.lm_head, lm_dev))
+            lm_head_offloaded = True
+        elif lm_dev is not None and lm_dev.type == "cpu":
+            lm_head_offloaded = True
+        if moved_io:
+            torch.cuda.empty_cache()
 
-    num_layers = len(adapter.layers)
-    st = OsmoseStreamer(num_layers, checkpoint_stride, (B, S, adapter.hidden_size), dtype, device)
-
-    def forward_layer(la, h):
-        return tiled_mlp_forward(la, tiled_attn_forward(la, adapter.rotary_emb, h, tile_size, q_heads_per_chunk, backend), tile_size)
-
+    st: OsmoseStreamer | None = None
     try:
+        emb_dev = _mod_device(adapter.embed_tokens) or device
+        with torch.no_grad():
+            first = adapter.embed_tokens(input_ids[:, : min(S, tile_size)].to(emb_dev)).to(device)
+            dtype = first.dtype
+            x = torch.empty((B, S, adapter.hidden_size), device=device, dtype=dtype)
+            x[:, : first.shape[1], :] = first
+            del first
+            for s in range(tile_size, S, tile_size):
+                e = min(s + tile_size, S)
+                x[:, s:e, :] = adapter.embed_tokens(input_ids[:, s:e].to(emb_dev)).to(device)
+
+        num_layers = len(adapter.layers)
+        st = OsmoseStreamer(num_layers, checkpoint_stride, (B, S, adapter.hidden_size), dtype, device, nvme_dir=nvme_dir)
+
+        def forward_layer(la, h):
+            return tiled_mlp_forward(la, tiled_attn_forward(la, adapter.rotary_emb, h, tile_size, q_heads_per_chunk, backend), tile_size)
+
         for idx, la in enumerate(adapter.layers):
             st.drain_completed_d2h()
             if idx % st.stride == 0:
@@ -392,7 +449,18 @@ def run_tiled_streamed_fwd_bwd(
             torch.cuda.synchronize(device)
         t_fwd = time.perf_counter()
 
-        loss_t, dy = tiled_lm_head_loss_backward(adapter, x, labels, head_tile_size)
+        # Pre-stage the last checkpoint from NVMe into pinned RAM while the LM head computes loss and backward.
+        st.stage_host_async("ckpt", st.num_blocks - 1)
+        lm_was_cpu = lm_head_offloaded or (_mod_device(adapter.lm_head) is not None and _mod_device(adapter.lm_head) != device)
+        if lm_was_cpu:
+            adapter.lm_head.to(device)
+        try:
+            loss_t, dy = tiled_lm_head_loss_backward(adapter, x, labels, head_tile_size)
+        finally:
+            if lm_was_cpu:
+                adapter.lm_head.to("cpu")
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
         loss = float(loss_t.item())
         del x
 
@@ -416,16 +484,23 @@ def run_tiled_streamed_fwd_bwd(
                 else:
                     x_l = st.consume_prefetched("scratch", off - 1)
 
-                def next_prefetch(off=off, b=b):
-                    if off >= 2:
-                        st.prefetch_async("scratch", off - 2)
-                    elif off == 1:
-                        st.prefetch_async("ckpt", b)
-                    elif b > 0:
-                        st.prefetch_async("ckpt", b - 1)
+                next_slot = (
+                    ("scratch", off - 2) if off >= 2
+                    else ("ckpt", b) if off == 1
+                    else ("ckpt", b - 1) if b > 0
+                    else None
+                )
+                if next_slot is not None:
+                    st.stage_host_async(*next_slot)
+
+                def next_prefetch(dst=None, slot=next_slot):
+                    if slot is not None:
+                        st.prefetch_async(*slot, dst=dst)
 
                 dy = tiled_layer_backward_inplace(
-                    adapter.layers[l_start + off], adapter.rotary_emb, x_l, dy, tile_size, q_heads_per_chunk, backend, prefetch_cb=next_prefetch
+                    adapter.layers[l_start + off], adapter.rotary_emb, x_l, dy,
+                    tile_size, q_heads_per_chunk, backend,
+                    prefetch_cb=next_prefetch, reuse_dy_for_prefetch=True,
                 )
                 del x_l
         st.flush_all_d2h()
@@ -453,19 +528,42 @@ def run_tiled_streamed_fwd_bwd(
             stall_ms=tel.stall_ms,
             overlap_efficiency=tel.overlap_efficiency,
             attn_backend=backend,
+            nvme_file_gib=tel.nvme_file_bytes / 2**30,
+            nvme_write_ms=tel.nvme_write_ms,
+            nvme_read_ms=tel.nvme_read_ms,
         )
     finally:
-        st.release()
+        if st is not None:
+            st.release()
+        for mod, orig_dev in moved_io:
+            mod.to(orig_dev)
 
 
 class TiledTransformerEngine:
     """A model plus its tiling settings. `step` runs one exact forward and backward and returns StepMetrics."""
 
-    def __init__(self, model: nn.Module, *, tile_size: int = 8192, head_tile_size: int = 2048, q_heads_per_chunk: int = 8,
-                 checkpoint_stride: int = 4, attn_backend: str | None = None) -> None:
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        tile_size: int = 8192,
+        head_tile_size: int = 2048,
+        q_heads_per_chunk: int = 8,
+        checkpoint_stride: int = 4,
+        attn_backend: str | None = None,
+        nvme_dir: str | Path | None = None,
+        offload_io_weights: bool = False,
+    ) -> None:
         self.model = model
-        self.config = dict(tile_size=tile_size, head_tile_size=head_tile_size, q_heads_per_chunk=q_heads_per_chunk,
-                           checkpoint_stride=checkpoint_stride, attn_backend=attn_backend)
+        self.config = dict(
+            tile_size=tile_size,
+            head_tile_size=head_tile_size,
+            q_heads_per_chunk=q_heads_per_chunk,
+            checkpoint_stride=checkpoint_stride,
+            attn_backend=attn_backend,
+            nvme_dir=nvme_dir,
+            offload_io_weights=offload_io_weights,
+        )
 
     def step(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None) -> StepMetrics:
         return run_tiled_streamed_fwd_bwd(self.model, input_ids, input_ids if labels is None else labels, **self.config)

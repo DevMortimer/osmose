@@ -93,6 +93,99 @@ def test_streamer_round_trips_checkpoints_and_scratch():
     st.release()
 
 
+def test_nvme_cold_ring_round_trips_and_matches_stock(tmp_path):
+    st = OsmoseStreamer(num_layers=7, checkpoint_stride=3, shape=(1, 5, 4), dtype=torch.bfloat16, device=torch.device("cpu"), nvme_dir=tmp_path)
+    ring_path = st._nvme_path
+    assert ring_path is not None and ring_path.exists()
+    assert st.telemetry.pinned_host_bytes == 2 * 5 * 4 * 2
+    xs = [torch.full((1, 5, 4), float(i + 1), dtype=torch.bfloat16) for i in range(5)]
+    for i in range(3):
+        st.offload_async("ckpt", i, xs[i])
+    st.offload_async("scratch", 0, xs[3])
+    st.stage_host_async("ckpt", 2)
+    assert torch.equal(st.consume_prefetched("ckpt", 2), xs[2])
+    assert torch.equal(st.consume_prefetched("scratch", 0), xs[3])
+    # Reusing the same scratch slot overwrites cleanly and invalidates stale staged data.
+    st.offload_async("scratch", 0, xs[4])
+    assert torch.equal(st.consume_prefetched("scratch", 0), xs[4])
+    st.release()
+    assert not ring_path.exists()
+
+    model = tiny("qwen2", lora=True)
+    ids = torch.randint(3, 500, (1, 96), generator=torch.Generator().manual_seed(7))
+    labels = ids.clone()
+    labels[:, :12] = -100
+    model.zero_grad(set_to_none=True)
+    ref_loss = model(input_ids=ids, labels=labels).loss
+    ref_loss.backward()
+    ref = grads(model)
+
+    model.zero_grad(set_to_none=True)
+    m = osmose.wrap_model(model, tile_size=40, head_tile_size=24, q_heads_per_chunk=3, checkpoint_stride=2, nvme_dir=tmp_path).step(ids, labels)
+    got = grads(model)
+    assert abs(m.loss - ref_loss.item()) < 1e-5
+    assert m.nvme_file_gib > 0.0 and list(tmp_path.glob("osmose_ring_*")) == []
+    for n in ref:
+        torch.testing.assert_close(got[n], ref[n], atol=2e-6, rtol=1e-4, msg=n)
+
+
+def test_qlora_4bit_gradients_match_stock(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for bitsandbytes NF4 QLoRA parity check")
+    bnb = pytest.importorskip("bitsandbytes")
+
+    torch.manual_seed(0)
+    cfg = transformers.Qwen2Config(
+        vocab_size=512, hidden_size=256, intermediate_size=512, num_hidden_layers=4,
+        num_attention_heads=8, num_key_value_heads=2, tie_word_embeddings=False,
+    )
+    base = transformers.Qwen2ForCausalLM(cfg).to(dtype=torch.bfloat16)
+    base.config._attn_implementation = "sdpa"
+    targets = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
+    for parent in base.modules():
+        for name, child in list(parent.named_children()):
+            if name in targets and isinstance(child, torch.nn.Linear):
+                q = bnb.nn.Linear4bit(
+                    child.in_features, child.out_features, bias=child.bias is not None,
+                    compute_dtype=torch.bfloat16, compress_statistics=True, quant_type="nf4",
+                )
+                q.load_state_dict(child.state_dict())
+                setattr(parent, name, q)
+    base = base.cuda()
+    model = peft.get_peft_model(base, peft.LoraConfig(
+        r=8, lora_alpha=16, lora_dropout=0.0, task_type="CAUSAL_LM", target_modules=sorted(targets),
+    ))
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0.0, 0.02)
+    model.eval()
+
+    ids = torch.randint(3, 500, (1, 2048), device="cuda", generator=torch.Generator(device="cuda").manual_seed(11))
+    labels = ids.clone()
+    labels[:, :64] = -100
+
+    model.zero_grad(set_to_none=True)
+    ref_loss = model(input_ids=ids, labels=labels, use_cache=False).loss
+    ref_loss.backward()
+    ref = grads(model)
+
+    model.zero_grad(set_to_none=True)
+    m = osmose.wrap_model(
+        model, tile_size=512, head_tile_size=512, q_heads_per_chunk=2,
+        checkpoint_stride=2, nvme_dir=tmp_path, offload_io_weights=True,
+    ).step(ids, labels)
+    got = grads(model)
+
+    assert abs(m.loss - ref_loss.item()) < 5e-3
+    assert ref.keys() == got.keys() and len(ref) == 4 * 7 * 2
+    assert list(tmp_path.glob("osmose_ring_*")) == []
+    a = torch.cat([ref[k].double().reshape(-1) for k in sorted(ref)])
+    b = torch.cat([got[k].double().reshape(-1) for k in sorted(got)])
+    cos = float((torch.dot(a, b) / (a.norm() * b.norm())).item())
+    assert cos > 0.9995, f"QLoRA global gradient cosine {cos:.6f} <= 0.9995"
+
+
 def test_unsupported_model_fails_early():
     with pytest.raises(AttributeError):
         osmose.wrap_model(torch.nn.Linear(2, 2))
@@ -106,6 +199,17 @@ def test_receipts_back_the_readme_headlines():
     rtx = load("rtx3060ti_262k.json")["engine_ladder"][0]
     step = rtx["steps"][0]
     assert rtx["seq_len"] == 262144 and round(step["peak_vram_gib"], 2) == 7.27 and round(step["overlap_efficiency"] * 100) == 98
+    q7 = load("rtx3060ti_7b_qlora_128k.json")
+    assert q7["model_id"] == "Qwen/Qwen2.5-7B"
+    assert q7["qlora_parity"]["qwen25_1_5b_2048"]["global_cos_sim"] > 0.9995
+    assert q7["qlora_parity"]["qwen25_7b_full_1024"]["global_cos_sim"] > 0.9995
+    stock_by = {r["seq_len"]: r for r in q7["stock_qlora_oom_probe"]}
+    assert stock_by[1024]["status"] == "OK" and stock_by[2048]["status"] == "OOM"
+    q7_by = {r["seq_len"]: r["steps"][0] for r in q7["engine_ladder"]}
+    assert round(q7_by[65536]["peak_vram_gib"], 2) == 6.20 and round(q7_by[65536]["overlap_efficiency"] * 100, 2) == 98.24
+    s128 = q7_by[131072]
+    assert round(s128["peak_vram_gib"], 2) == 7.08 and s128["host_rss_gib"] < 11.0
+    assert round(s128["overlap_efficiency"] * 100, 2) == 98.24 and s128["nvme_ring_cleaned_up"] is True
     big = {r["seq_len"]: r for r in load("h200_30b_long_context.json")["engine_ladder"]}
     s = big[524288]["steps"][0]
     assert round(s["overlap_efficiency"] * 100, 2) == 98.94 and s["peak_vram_allocated_gib"] == 119.22

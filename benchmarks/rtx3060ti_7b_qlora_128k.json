@@ -1,0 +1,172 @@
+{
+ "schema": "osmose_rtx3060ti_7b_qlora_128k_v1",
+ "timestamp_utc": "2026-12-03T15:12:27Z",
+ "hardware": {
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "transformers": "5.24.1",
+  "peft": "0.22.0",
+  "bitsandbytes": "0.50.2",
+  "device_name": "NVIDIA GeForce RTX 3060 Ti",
+  "total_vram_gib": 7.708,
+  "nvidia_smi": "NVIDIA GeForce RTX 3060 Ti, 8192 MiB, 7866 MiB, 615.78.08"
+ },
+ "model_id": "Qwen/Qwen2.5-7B",
+ "quantization": "NF4 double-quant, bfloat16 compute, LoRA r=16 on all 7 linear projections",
+ "qlora_parity": {
+  "qwen25_1_5b_2048": {
+   "label": "real_qwen25_1_5b_2048",
+   "model_id": "Qwen/Qwen2.5-1.5B",
+   "seq_len": 2048,
+   "status": "OK",
+   "num_lora_grad_tensors": 392,
+   "stock_loss": 12.47378,
+   "osmose_loss": 12.47622,
+   "loss_abs_diff": 0.00244,
+   "global_cos_sim": 0.999846,
+   "o_proj_cos_sim": 0.999837,
+   "rel_l2": 0.017768,
+   "passed_gt_0_9995": true,
+   "host_rss_gib": 2.317
+  },
+  "qwen25_7b_full_1024": {
+   "label": "real_7b",
+   "model_id": "Qwen/Qwen2.5-7B",
+   "seq_len": 1024,
+   "status": "OK",
+   "num_lora_grad_tensors": 392,
+   "stock_loss": 12.53087,
+   "osmose_loss": 12.53148,
+   "loss_abs_diff": 0.000617,
+   "global_cos_sim": 0.999665,
+   "o_proj_cos_sim": 0.999472,
+   "rel_l2": 0.026007,
+   "passed_gt_0_9995": true,
+   "host_rss_gib": 4.091
+  }
+ },
+ "stock_qlora_oom_probe": [
+  {
+   "seq_len": 512,
+   "status": "OK",
+   "loss": 12.7747,
+   "grad_norm": 1.86568,
+   "step_seconds": 1.374,
+   "tokens_per_sec": 372.6,
+   "weights_vram_gib": 5.317,
+   "peak_vram_gib": 6.29,
+   "host_rss_gib": 1.828,
+   "host_anon_gib": 1.345
+  },
+  {
+   "seq_len": 1024,
+   "status": "OK",
+   "loss": 12.59663,
+   "grad_norm": 1.71794,
+   "step_seconds": 2.423,
+   "tokens_per_sec": 422.62,
+   "weights_vram_gib": 5.317,
+   "peak_vram_gib": 7.263,
+   "host_rss_gib": 1.765,
+   "host_anon_gib": 1.347
+  },
+  {
+   "seq_len": 2048,
+   "status": "OOM",
+   "weights_vram_gib": 5.317,
+   "peak_vram_gib": 6.33,
+   "host_rss_gib": 1.588,
+   "error": "CUDA out of memory. Tried to allocate 1.16 GiB. GPU 0 has a total capacity of 7.71 GiB of which 1.12 GiB is free. Including non-PyTorch memory, this process has 6.56 GiB memory in use. Of the allocated memory 6.32 GiB is"
+  }
+ ],
+ "engine_ladder": [
+  {
+   "seq_len": 65536,
+   "status": "OK",
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 512,
+    "q_heads_per_chunk": 7,
+    "checkpoint_stride": 1,
+    "offload_io_weights": true,
+    "nvme_cold_tier": true,
+    "lora_r": 16
+   },
+   "model_stats": {
+    "params_full_model": 7615616512,
+    "params_trainable_lora": 40370176,
+    "weights_vram_gib": 5.317
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.50077,
+     "grad_norm": 1.86838,
+     "step_seconds": 356.66,
+     "fwd_seconds": 80.5,
+     "bwd_seconds": 275.94,
+     "opt_seconds": 0.218,
+     "tokens_per_sec": 183.75,
+     "peak_vram_gib": 6.199,
+     "pinned_host_gib": 0.875,
+     "nvme_file_gib": 12.25,
+     "nvme_write_ms": 11600.44,
+     "nvme_read_ms": 10177.84,
+     "host_rss_gib": 4.69,
+     "host_anon_gib": 3.329,
+     "d2h_ms": 1010.23,
+     "h2d_ms": 989.7,
+     "stall_ms": 35.21,
+     "stall_pct_of_step": 0.0099,
+     "overlap_efficiency": 0.9824,
+     "attn_backend": "sdpa_flash",
+     "nvme_ring_cleaned_up": true
+    }
+   ]
+  },
+  {
+   "seq_len": 131072,
+   "status": "OK",
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 512,
+    "q_heads_per_chunk": 1,
+    "checkpoint_stride": 1,
+    "offload_io_weights": true,
+    "nvme_cold_tier": true,
+    "lora_r": 16
+   },
+   "model_stats": {
+    "params_full_model": 7615616512,
+    "params_trainable_lora": 40370176,
+    "weights_vram_gib": 5.317
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.49972,
+     "grad_norm": 1.73658,
+     "step_seconds": 1877.97,
+     "fwd_seconds": 385.23,
+     "bwd_seconds": 1492.62,
+     "opt_seconds": 0.111,
+     "tokens_per_sec": 69.79,
+     "peak_vram_gib": 7.075,
+     "pinned_host_gib": 1.75,
+     "nvme_file_gib": 24.5,
+     "nvme_write_ms": 26135.78,
+     "nvme_read_ms": 21477.57,
+     "host_rss_gib": 5.38,
+     "host_anon_gib": 3.08,
+     "d2h_ms": 2007.7,
+     "h2d_ms": 1972.65,
+     "stall_ms": 70.21,
+     "stall_pct_of_step": 0.0037,
+     "overlap_efficiency": 0.9824,
+     "attn_backend": "sdpa_flash",
+     "nvme_ring_cleaned_up": true
+    }
+   ]
+  }
+ ]
+}

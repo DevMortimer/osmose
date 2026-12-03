@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
+import os
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -110,22 +114,54 @@ def apply_rope_bshd(x_bshd: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) 
     return (x_bshd * cos) + (rotate_half(x_bshd) * sin)
 
 
-def linear_col_slice(module: nn.Module, x_chunk: torch.Tensor, col_start: int, col_end: int, add_bias: bool) -> torch.Tensor:
-    """Contribution of input columns [col_start, col_end) through an nn.Linear or a PEFT LoRA Linear."""
-    if hasattr(module, "base_layer") and hasattr(module, "lora_A"):
-        base = module.base_layer
-        bias = base.bias if (add_bias and base.bias is not None) else None
+def dequantize_4bit_weight(module: nn.Module, dtype: torch.dtype | None = None) -> torch.Tensor | None:
+    """Dequantize a bitsandbytes Linear4bit (or PEFT LoRA wrapping one) into a transient dense weight, or return None."""
+    base = module.base_layer if (hasattr(module, "base_layer") and hasattr(module, "lora_A")) else module
+    w = getattr(base, "weight", None)
+    if w is None:
+        return None
+    qs = getattr(w, "quant_state", None)
+    if qs is None and not getattr(w, "bnb_quantized", False) and getattr(base, "quant_state", None) is None:
+        return None
+    import bitsandbytes as bnb
+
+    if qs is None and hasattr(bnb.nn.modules, "fix_4bit_weight_quant_state_from_module"):
+        bnb.nn.modules.fix_4bit_weight_quant_state_from_module(base)
+        qs = getattr(base.weight, "quant_state", None)
+    if qs is None:
+        return None
+    target = getattr(base, "compute_dtype", None) or dtype or qs.dtype
+    with torch.no_grad():
+        return bnb.functional.dequantize_4bit(base.weight.data, qs).to(target)
+
+
+def linear_col_slice(
+    module: nn.Module,
+    x_chunk: torch.Tensor,
+    col_start: int,
+    col_end: int,
+    add_bias: bool,
+    *,
+    base_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Contribution of input columns [col_start, col_end) through nn.Linear, bitsandbytes Linear4bit, or PEFT LoRA."""
+    is_lora = hasattr(module, "base_layer") and hasattr(module, "lora_A")
+    base = module.base_layer if is_lora else module
+    w = base_weight if base_weight is not None else dequantize_4bit_weight(base, dtype=x_chunk.dtype)
+    bias = base.bias if (add_bias and getattr(base, "bias", None) is not None) else None
+    if w is not None:
+        b = bias.to(w.dtype) if bias is not None else None
+        out = F.linear(x_chunk.to(w.dtype), w[:, col_start:col_end], b).to(x_chunk.dtype)
+    else:
         out = F.linear(x_chunk, base.weight[:, col_start:col_end], bias)
-        if not getattr(module, "disable_adapters", False) and not getattr(module, "merged", False):
-            for name in module.active_adapters:
-                if name not in module.lora_A:
-                    continue
-                lora_a, lora_b = module.lora_A[name], module.lora_B[name]
-                h = F.linear(x_chunk.to(lora_a.weight.dtype), lora_a.weight[:, col_start:col_end])
-                out = out + F.linear(h, lora_b.weight).to(out.dtype) * module.scaling[name]
-        return out
-    bias = module.bias if (add_bias and module.bias is not None) else None
-    return F.linear(x_chunk, module.weight[:, col_start:col_end], bias)
+    if is_lora and not getattr(module, "disable_adapters", False) and not getattr(module, "merged", False):
+        for name in module.active_adapters:
+            if name not in module.lora_A:
+                continue
+            lora_a, lora_b = module.lora_A[name], module.lora_B[name]
+            h = F.linear(x_chunk.to(lora_a.weight.dtype), lora_a.weight[:, col_start:col_end])
+            out = out + (F.linear(h, lora_b.weight) * module.scaling[name]).to(out.dtype)
+    return out
 
 
 @dataclass
@@ -138,6 +174,11 @@ class StreamTelemetry:
     d2h_ms: float = 0.0
     h2d_ms: float = 0.0
     stall_ms: float = 0.0
+    nvme_file_bytes: int = 0
+    nvme_writes: int = 0
+    nvme_reads: int = 0
+    nvme_write_ms: float = 0.0
+    nvme_read_ms: float = 0.0
 
     @property
     def total_transfer_ms(self) -> float:
@@ -152,14 +193,27 @@ class StreamTelemetry:
         return max(0.0, min(1.0, 1.0 - self.stall_ms / tot))
 
 
+_NVME_IO_CHUNK = 64 * 1024 * 1024
+
+
 class OsmoseStreamer:
-    """Keeps layer-boundary activations in pinned host RAM, copied on a dedicated CUDA stream.
+    """Keeps layer-boundary activations in pinned host RAM (or a two-stage pinned-DMA + NVMe ring), copied on a CUDA stream.
 
     Slots: one checkpoint per `checkpoint_stride` layers plus `stride - 2` scratch slots reused by every block's
-    recompute. One H2D prefetch is in flight at a time; on CPU every copy is synchronous.
+    recompute. When `nvme_dir` is set, only two pinned DMA staging buffers live in host RAM (one for D2H, one for H2D)
+    and cold slots spill asynchronously to a preallocated file on NVMe that is unlinked on release.
     """
 
-    def __init__(self, num_layers: int, checkpoint_stride: int, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> None:
+    def __init__(
+        self,
+        num_layers: int,
+        checkpoint_stride: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        nvme_dir: str | Path | None = None,
+    ) -> None:
         self.num_layers = num_layers
         self.stride = max(1, checkpoint_stride)
         self.shape = shape
@@ -169,17 +223,101 @@ class OsmoseStreamer:
         self.copy_stream = torch.cuda.Stream(device=device) if self.is_cuda else None
         self.num_blocks = math.ceil(num_layers / self.stride)
         self.num_scratch = max(0, self.stride - 2)
+        self._slot_nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        self._slot_stride = -(-self._slot_nbytes // 4096) * 4096
 
         self._registered: list[int] = []
-        self.ckpt_host = [self._alloc_host() for _ in range(self.num_blocks)]
-        self.scratch_host = [self._alloc_host() for _ in range(self.num_scratch)]
-        nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size() * (self.num_blocks + self.num_scratch)
-        self.telemetry = StreamTelemetry(pinned_host_bytes=nbytes, num_checkpoint_slots=self.num_blocks, num_scratch_slots=self.num_scratch)
+        self._use_nvme = nvme_dir is not None
+        self._nvme_fd: int | None = None
+        self._nvme_path: Path | None = None
+        self._d2h_pool: ThreadPoolExecutor | None = None
+        self._h2d_pool: ThreadPoolExecutor | None = None
+        self._d2h_io_future: Future | None = None
+        self._h2d_io_future: Future | None = None
+        self._h2d_stage_key: tuple[str, int] | None = None
+        self._h2d_cuda_end: Any = None
+        self._slot_write_futures: dict[tuple[str, int], Future] = {}
+        self._slot_read_futures: dict[tuple[str, int], Future] = {}
+
+        if self._use_nvme:
+            self.ckpt_host: list[torch.Tensor] = []
+            self.scratch_host: list[torch.Tensor] = []
+            self._d2h_stage: torch.Tensor | None = self._alloc_host()
+            self._h2d_stage: torch.Tensor | None = self._alloc_host()
+            self._d2h_mv = memoryview(self._d2h_stage.reshape(-1).view(torch.uint8).numpy())
+            self._h2d_mv = memoryview(self._h2d_stage.reshape(-1).view(torch.uint8).numpy())
+            ring_dir = Path(nvme_dir)
+            ring_dir.mkdir(parents=True, exist_ok=True)
+            self._nvme_path = ring_dir / f"osmose_ring_{os.getpid()}_{id(self)}.bin"
+            self._nvme_fd = os.open(self._nvme_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            total_slots = self.num_blocks + self.num_scratch
+            nvme_bytes = self._slot_stride * total_slots
+            if nvme_bytes > 0:
+                if hasattr(os, "posix_fallocate"):
+                    try:
+                        os.posix_fallocate(self._nvme_fd, 0, nvme_bytes)
+                    except OSError:
+                        os.ftruncate(self._nvme_fd, nvme_bytes)
+                else:
+                    os.ftruncate(self._nvme_fd, nvme_bytes)
+            self._d2h_pool = ThreadPoolExecutor(max_workers=1)
+            self._h2d_pool = ThreadPoolExecutor(max_workers=1)
+            pinned_bytes = 2 * self._slot_nbytes
+        else:
+            self._d2h_stage = None
+            self._h2d_stage = None
+            self._d2h_mv = None
+            self._h2d_mv = None
+            self.ckpt_host = [self._alloc_host() for _ in range(self.num_blocks)]
+            self.scratch_host = [self._alloc_host() for _ in range(self.num_scratch)]
+            pinned_bytes = self._slot_nbytes * (self.num_blocks + self.num_scratch)
+            nvme_bytes = 0
+
+        self.telemetry = StreamTelemetry(
+            pinned_host_bytes=pinned_bytes,
+            num_checkpoint_slots=self.num_blocks,
+            num_scratch_slots=self.num_scratch,
+            nvme_file_bytes=nvme_bytes,
+        )
 
         self._pending_d2h: list[tuple[torch.Tensor, Any, Any]] = []
         self._d2h_events: dict[tuple[str, int], Any] = {}
         self._prefetch_slot: tuple[tuple[str, int], torch.Tensor, Any, Any] | None = None
         self._needs: list[tuple[Any, Any]] = []
+
+    def _slot_offset(self, kind: str, idx: int) -> int:
+        slot = idx if kind == "ckpt" else (self.num_blocks + idx)
+        return slot * self._slot_stride
+
+    def _pwrite_all(self, offset: int, mv: memoryview) -> None:
+        assert self._nvme_fd is not None
+        pos = 0
+        total = len(mv)
+        while pos < total:
+            end = min(pos + _NVME_IO_CHUNK, total)
+            n = os.pwrite(self._nvme_fd, mv[pos:end], offset + pos)
+            if n <= 0:
+                raise OSError("short pwrite to NVMe ring")
+            pos += n
+
+    def _pread_all(self, offset: int, mv: memoryview) -> None:
+        assert self._nvme_fd is not None
+        pos = 0
+        total = len(mv)
+        while pos < total:
+            end = min(pos + _NVME_IO_CHUNK, total)
+            chunk = os.pread(self._nvme_fd, end - pos, offset + pos)
+            if not chunk:
+                raise OSError("unexpected EOF reading NVMe ring")
+            mv[pos : pos + len(chunk)] = chunk
+            pos += len(chunk)
+
+    def _fadvise_dontneed(self, offset: int) -> None:
+        if self._nvme_fd is not None and hasattr(os, "posix_fadvise") and self._slot_stride > 0:
+            try:
+                os.posix_fadvise(self._nvme_fd, offset, self._slot_stride, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
 
     def _alloc_host(self) -> torch.Tensor:
         """A pinned host buffer of exactly the activation's size.
@@ -187,7 +325,7 @@ class OsmoseStreamer:
         PyTorch's caching host allocator rounds requests above 1 GiB up to a power of two (14 GB becomes 16 GB), so large
         buffers are page-aligned and cudaHostRegister'd at their exact size; on failure they stay pageable.
         """
-        nbytes = math.prod(self.shape) * torch.empty((), dtype=self.dtype).element_size()
+        nbytes = self._slot_nbytes
         if not self.is_cuda or nbytes < (1 << 30):
             return torch.empty(self.shape, dtype=self.dtype, pin_memory=self.is_cuda)
         page = 4096
@@ -239,10 +377,84 @@ class OsmoseStreamer:
             self.telemetry.stall_ms = sum(max(0.0, need.elapsed_time(ready)) for need, ready in self._needs)
         return self.telemetry
 
+    def stage_host_async(self, kind: str, idx: int) -> None:
+        """Start reading a cold NVMe slot into the pinned H2D staging buffer on a CPU thread (no-op in RAM mode)."""
+        if not self._use_nvme:
+            return
+        key = (kind, idx)
+        if self._h2d_stage_key == key:
+            return
+        if self._h2d_io_future is not None:
+            self._h2d_io_future.result()
+        prev_cuda_end = self._h2d_cuda_end
+        write_fut = self._slot_write_futures.get(key)
+        off = self._slot_offset(kind, idx)
+        self._h2d_stage_key = key
+        assert self._h2d_pool is not None and self._h2d_mv is not None
+
+        def _read_slot() -> None:
+            if prev_cuda_end is not None:
+                prev_cuda_end.synchronize()
+            if write_fut is not None:
+                write_fut.result()
+            t0 = time.perf_counter()
+            self._pread_all(off, self._h2d_mv)
+            self._fadvise_dontneed(off)
+            self.telemetry.nvme_reads += 1
+            self.telemetry.nvme_read_ms += (time.perf_counter() - t0) * 1000.0
+
+        fut = self._h2d_pool.submit(_read_slot)
+        self._h2d_io_future = fut
+        self._slot_read_futures[key] = fut
+
     def offload_async(self, kind: str, idx: int, x_gpu: torch.Tensor) -> None:
         self.drain_completed_d2h()
-        host = self._host(kind, idx)
+        key = (kind, idx)
         self.telemetry.d2h_transfers += 1
+        if self._use_nvme:
+            if self._d2h_io_future is not None:
+                self._d2h_io_future.result()
+            host = self._d2h_stage
+            assert host is not None and self._d2h_pool is not None and self._d2h_mv is not None
+            # Invalidate H2D stage cache if it held an older version of this same slot (e.g. reused scratch slot).
+            if self._h2d_stage_key == key:
+                if self._h2d_io_future is not None:
+                    self._h2d_io_future.result()
+                self._h2d_stage_key = None
+            prior_read = self._slot_read_futures.get(key)
+            off = self._slot_offset(kind, idx)
+            if not self.is_cuda:
+                host.copy_(x_gpu)
+                end = None
+            else:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(self.device))
+                x_gpu.record_stream(self.copy_stream)
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                with torch.cuda.stream(self.copy_stream):
+                    self.copy_stream.wait_event(ready)
+                    start.record(self.copy_stream)
+                    host.copy_(x_gpu, non_blocking=True)
+                    end.record(self.copy_stream)
+                self._pending_d2h.append((x_gpu, start, end))
+
+            def _write_slot() -> None:
+                if end is not None:
+                    end.synchronize()
+                if prior_read is not None:
+                    prior_read.result()
+                t0 = time.perf_counter()
+                self._pwrite_all(off, self._d2h_mv)
+                self._fadvise_dontneed(off)
+                self.telemetry.nvme_writes += 1
+                self.telemetry.nvme_write_ms += (time.perf_counter() - t0) * 1000.0
+
+            fut = self._d2h_pool.submit(_write_slot)
+            self._d2h_io_future = fut
+            self._slot_write_futures[key] = fut
+            return
+
+        host = self._host(kind, idx)
         if not self.is_cuda:
             host.copy_(x_gpu)
             return
@@ -255,24 +467,33 @@ class OsmoseStreamer:
             start.record(self.copy_stream)
             host.copy_(x_gpu, non_blocking=True)
             end.record(self.copy_stream)
-        self._d2h_events[(kind, idx)] = end
+        self._d2h_events[key] = end
         self._pending_d2h.append((x_gpu, start, end))
 
-    def prefetch_async(self, kind: str, idx: int) -> None:
+    def prefetch_async(self, kind: str, idx: int, dst: torch.Tensor | None = None) -> None:
         key = (kind, idx)
         if self._prefetch_slot is not None and self._prefetch_slot[0] == key:
             return
-        host = self._host(kind, idx)
+        if self._use_nvme:
+            self.stage_host_async(kind, idx)
+            if self._h2d_io_future is not None:
+                self._h2d_io_future.result()
+            host = self._h2d_stage
+            assert host is not None
+        else:
+            host = self._host(kind, idx)
         self.telemetry.h2d_transfers += 1
         if not self.is_cuda:
-            self._prefetch_slot = (key, host.clone(), None, None)
+            out = host.clone() if dst is None else dst.copy_(host)
+            self._prefetch_slot = (key, out, None, None)
             return
-        dst = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-        # The caching allocator may hand back a block the compute stream is still using; the copy waits for it.
+        if dst is None:
+            dst = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        # The caching allocator (or caller reusing a dead buffer) may still have compute using dst; wait for it.
         alloc = torch.cuda.Event()
         alloc.record(torch.cuda.current_stream(self.device))
         dst.record_stream(self.copy_stream)
-        d2h = self._d2h_events.get(key)
+        d2h = None if self._use_nvme else self._d2h_events.get(key)
         start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         with torch.cuda.stream(self.copy_stream):
             self.copy_stream.wait_event(alloc)
@@ -281,6 +502,8 @@ class OsmoseStreamer:
             start.record(self.copy_stream)
             dst.copy_(host, non_blocking=True)
             end.record(self.copy_stream)
+        if self._use_nvme:
+            self._h2d_cuda_end = end
         self._prefetch_slot = (key, dst, start, end)
 
     def consume_prefetched(self, kind: str, idx: int) -> torch.Tensor:
@@ -298,13 +521,51 @@ class OsmoseStreamer:
         return dst
 
     def release(self) -> None:
+        if self._d2h_io_future is not None:
+            try:
+                self._d2h_io_future.result()
+            except Exception:
+                pass
+            self._d2h_io_future = None
+        if self._h2d_io_future is not None:
+            try:
+                self._h2d_io_future.result()
+            except Exception:
+                pass
+            self._h2d_io_future = None
+        if self._d2h_pool is not None:
+            self._d2h_pool.shutdown(wait=True)
+            self._d2h_pool = None
+        if self._h2d_pool is not None:
+            self._h2d_pool.shutdown(wait=True)
+            self._h2d_pool = None
+        self._slot_write_futures.clear()
+        self._slot_read_futures.clear()
+        self._h2d_stage_key = None
+        self._h2d_cuda_end = None
+        if self._nvme_fd is not None:
+            try:
+                os.close(self._nvme_fd)
+            except OSError:
+                pass
+            self._nvme_fd = None
+        if self._nvme_path is not None:
+            try:
+                self._nvme_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._nvme_path = None
         self._pending_d2h.clear()
         self._d2h_events.clear()
         self._needs.clear()
         self._prefetch_slot = None
+        self._d2h_mv = None
+        self._h2d_mv = None
         for ptr in self._registered:
             torch.cuda.cudart().cudaHostUnregister(ptr)
         self._registered.clear()
+        self._d2h_stage = None
+        self._h2d_stage = None
         self.ckpt_host.clear()
         self.scratch_host.clear()
 
