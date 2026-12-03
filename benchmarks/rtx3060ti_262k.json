@@ -1,0 +1,59 @@
+{
+ "schema": "osmose_rtx3060ti_262k_v1",
+ "timestamp_utc": "2026-12-03T08:15:03Z",
+ "hardware": {
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "device_name": "NVIDIA GeForce RTX 3060 Ti",
+  "total_vram_gib": 7.708,
+  "nvidia_smi": "NVIDIA GeForce RTX 3060 Ti, 8192 MiB, 7866 MiB, 615.78.08"
+ },
+ "model_id": "Qwen/Qwen2.5-1.5B",
+ "engine_ladder": [
+  {
+   "seq_len": 262144,
+   "status": "OK",
+   "config": {
+    "tile_size": 4096,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 1,
+    "checkpoint_stride": 4
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.56061,
+     "grad_norm": 2.12569,
+     "step_seconds": 1613.75,
+     "fwd_seconds": 280.53,
+     "bwd_seconds": 1332.96,
+     "tokens_per_sec": 162.4,
+     "peak_vram_gib": 7.271,
+     "pinned_host_gib": 6.75,
+     "host_rss_gib": 10.67,
+     "d2h_ms": 1296.94,
+     "h2d_ms": 1692.39,
+     "stall_ms": 60.24,
+     "overlap_efficiency": 0.9798
+    }
+   ]
+  }
+ ],
+ "stock_oom_probe": [
+  {
+   "seq_len": 2048,
+   "status": "OK",
+   "loss": 12.64226,
+   "grad_norm": 1.90679,
+   "peak_vram_gib": 7.178,
+   "step_seconds": 1.33
+  },
+  {
+   "seq_len": 4096,
+   "status": "OOM",
+   "peak_vram_gib": 5.206,
+   "error": "CUDA out of memory. Tried to allocate 2.32 GiB. GPU 0 has a total capacity of 7.71 GiB of which 2.24 GiB is free. Including non-PyTorch memory, this process has 5.43 GiB memory in use. Of the allocate"
+  }
+ ],
+ "source_sha256": "ff4feeb421c834702fdc4371b7a777cf412d417cc8d3f08378d1bb5ef8316211"
+}

@@ -1,0 +1,139 @@
+{
+ "schema": "osmose_rtx3060ti_ladder_v1",
+ "source_sha256": "b1e243bbd106feef002876366a383c573c975bb28887c05ad16150abd8ba2a09",
+ "timestamp_utc": "2026-12-03T08:15:03Z",
+ "hardware": {
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "device_name": "NVIDIA GeForce RTX 3060 Ti",
+  "total_vram_gib": 7.708,
+  "nvidia_smi": "NVIDIA GeForce RTX 3060 Ti, 8192 MiB, 7866 MiB, 615.78.08"
+ },
+ "model_id": "Qwen/Qwen2.5-1.5B",
+ "stock_oom_probe": [
+  {
+   "seq_len": 2048,
+   "status": "OK",
+   "loss": 12.64226,
+   "grad_norm": 1.90679,
+   "peak_vram_gib": 7.178,
+   "step_seconds": 1.33
+  },
+  {
+   "seq_len": 4096,
+   "status": "OOM",
+   "peak_vram_gib": 5.206,
+   "error": "CUDA out of memory. Tried to allocate 2.32 GiB. GPU 0 has a total capacity of 7.71 GiB of which 2.24 GiB is free. Including non-PyTorch memory, this process has 5.43 GiB memory in use. Of the allocate"
+  }
+ ],
+ "engine_ladder": [
+  {
+   "seq_len": 32768,
+   "status": "OK",
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.5002,
+     "grad_norm": 1.9561,
+     "step_seconds": 63.0,
+     "tokens_per_sec": 520.4,
+     "peak_vram_gib": 5.17,
+     "pinned_host_gib": 0.84,
+     "host_rss_gib": 5.4,
+     "overlap_efficiency": 0.98
+    }
+   ]
+  },
+  {
+   "seq_len": 65536,
+   "status": "OK",
+   "config": {
+    "tile_size": 4096,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.4746,
+     "grad_norm": 2.0255,
+     "step_seconds": 157.1,
+     "tokens_per_sec": 417.1,
+     "peak_vram_gib": 5.36,
+     "pinned_host_gib": 1.69,
+     "host_rss_gib": 6.53,
+     "overlap_efficiency": 0.98
+    }
+   ]
+  },
+  {
+   "seq_len": 131072,
+   "status": "OK",
+   "config": {
+    "tile_size": 4096,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.5185,
+     "grad_norm": 2.2203,
+     "step_seconds": 448.7,
+     "tokens_per_sec": 292.1,
+     "peak_vram_gib": 6.02,
+     "pinned_host_gib": 3.38,
+     "host_rss_gib": 10.25,
+     "overlap_efficiency": 0.98
+    },
+    {
+     "step": 2,
+     "loss": 12.4201,
+     "grad_norm": 1.8632,
+     "step_seconds": 448.9,
+     "tokens_per_sec": 292.0,
+     "peak_vram_gib": 6.16,
+     "pinned_host_gib": 3.38,
+     "host_rss_gib": 10.25,
+     "overlap_efficiency": 0.98
+    }
+   ]
+  },
+  {
+   "seq_len": 262144,
+   "status": "OK",
+   "config": {
+    "tile_size": 4096,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 1,
+    "checkpoint_stride": 4
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.56061,
+     "grad_norm": 2.12569,
+     "step_seconds": 1613.75,
+     "fwd_seconds": 280.53,
+     "bwd_seconds": 1332.96,
+     "tokens_per_sec": 162.4,
+     "peak_vram_gib": 7.271,
+     "pinned_host_gib": 6.75,
+     "host_rss_gib": 10.67,
+     "d2h_ms": 1296.94,
+     "h2d_ms": 1692.39,
+     "stall_ms": 60.24,
+     "overlap_efficiency": 0.9798
+    }
+   ]
+  }
+ ]
+}

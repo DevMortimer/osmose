@@ -1,0 +1,306 @@
+{
+ "schema": "osmose_crossover_8gb_v1",
+ "gpu": "NVIDIA GeForce RTX 3060 Ti",
+ "torch": "2.15.0+cu132",
+ "model_id": "Qwen/Qwen2.5-1.5B",
+ "lora": "r16 on all linear layers, bf16",
+ "rows": [
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 512,
+   "warmup_steps": 1,
+   "loss": 12.9194,
+   "step_seconds": 0.3048,
+   "stall_ms": 0.0,
+   "status": "OK",
+   "tokens_per_sec": 1679.7219,
+   "stall_pct_of_step": 0.0,
+   "peak_vram_gib": 3.8578,
+   "host_rss_peak_gib": 3.0246
+  },
+  {
+   "method": "save_on_cpu",
+   "seq_len": 512,
+   "warmup_steps": 1,
+   "loss": 12.9194,
+   "step_seconds": 1.1904,
+   "stall_ms": 954.626,
+   "status": "OK",
+   "tokens_per_sec": 430.0959,
+   "stall_pct_of_step": 80.1915,
+   "peak_vram_gib": 3.8136,
+   "host_rss_peak_gib": 9.7931
+  },
+  {
+   "method": "osmose",
+   "seq_len": 512,
+   "warmup_steps": 1,
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.918,
+   "step_seconds": 0.9996,
+   "stall_ms": 0.1087,
+   "transfer_ms": 7.1289,
+   "overlap_efficiency": 0.9848,
+   "pinned_host_gib": 0.0132,
+   "status": "OK",
+   "tokens_per_sec": 512.2184,
+   "stall_pct_of_step": 0.0109,
+   "peak_vram_gib": 3.9623,
+   "host_rss_peak_gib": 2.0573
+  },
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 1024,
+   "warmup_steps": 1,
+   "loss": 12.8121,
+   "step_seconds": 0.5865,
+   "stall_ms": 0.0,
+   "status": "OK",
+   "tokens_per_sec": 1745.9318,
+   "stall_pct_of_step": 0.0,
+   "peak_vram_gib": 4.7713,
+   "host_rss_peak_gib": 2.0587
+  },
+  {
+   "status": "HOST_OOM",
+   "host_rss_gib": 12.01,
+   "limit_gib": 12.0,
+   "method": "save_on_cpu",
+   "seq_len": 1024
+  },
+  {
+   "method": "osmose",
+   "seq_len": 1024,
+   "warmup_steps": 1,
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.813,
+   "step_seconds": 1.5705,
+   "stall_ms": 0.2455,
+   "transfer_ms": 13.802,
+   "overlap_efficiency": 0.9822,
+   "pinned_host_gib": 0.0264,
+   "status": "OK",
+   "tokens_per_sec": 652.0416,
+   "stall_pct_of_step": 0.0156,
+   "peak_vram_gib": 4.9825,
+   "host_rss_peak_gib": 3.5492
+  },
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 2048,
+   "warmup_steps": 1,
+   "loss": 12.674,
+   "step_seconds": 1.1675,
+   "stall_ms": 0.0,
+   "status": "OK",
+   "tokens_per_sec": 1754.1132,
+   "stall_pct_of_step": 0.0,
+   "peak_vram_gib": 6.5985,
+   "host_rss_peak_gib": 2.0676
+  },
+  {
+   "status": "HOST_OOM",
+   "host_rss_gib": 12.01,
+   "limit_gib": 12.0,
+   "method": "save_on_cpu",
+   "seq_len": 2048
+  },
+  {
+   "method": "osmose",
+   "seq_len": 2048,
+   "warmup_steps": 1,
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.671,
+   "step_seconds": 2.9925,
+   "stall_ms": 0.5065,
+   "transfer_ms": 27.2532,
+   "overlap_efficiency": 0.9814,
+   "pinned_host_gib": 0.0527,
+   "status": "OK",
+   "tokens_per_sec": 684.3717,
+   "stall_pct_of_step": 0.0169,
+   "peak_vram_gib": 4.9903,
+   "host_rss_peak_gib": 3.5137
+  },
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 4096,
+   "warmup_steps": 1,
+   "status": "OOM",
+   "error": "CUDA out of memory",
+   "peak_vram_gib": 6.7871,
+   "host_rss_peak_gib": 2.2281
+  },
+  {
+   "method": "save_on_cpu",
+   "seq_len": 4096,
+   "status": "not run: out of memory at 2048"
+  },
+  {
+   "method": "osmose",
+   "seq_len": 4096,
+   "warmup_steps": 1,
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.5409,
+   "step_seconds": 6.1059,
+   "stall_ms": 1.0451,
+   "transfer_ms": 54.1766,
+   "overlap_efficiency": 0.9807,
+   "pinned_host_gib": 0.1055,
+   "status": "OK",
+   "tokens_per_sec": 670.8275,
+   "stall_pct_of_step": 0.0171,
+   "peak_vram_gib": 5.0021,
+   "host_rss_peak_gib": 2.1346
+  },
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 8192,
+   "status": "not run: out of memory at 4096"
+  },
+  {
+   "method": "save_on_cpu",
+   "seq_len": 8192,
+   "status": "not run: out of memory at 2048"
+  },
+  {
+   "method": "osmose",
+   "seq_len": 8192,
+   "warmup_steps": 1,
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.5253,
+   "step_seconds": 12.7354,
+   "stall_ms": 1.9096,
+   "transfer_ms": 105.4811,
+   "overlap_efficiency": 0.9819,
+   "pinned_host_gib": 0.2109,
+   "status": "OK",
+   "tokens_per_sec": 643.2458,
+   "stall_pct_of_step": 0.015,
+   "peak_vram_gib": 5.0255,
+   "host_rss_peak_gib": 2.0774
+  },
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 32768,
+   "status": "not run: out of memory at 4096"
+  },
+  {
+   "method": "save_on_cpu",
+   "seq_len": 32768,
+   "status": "not run: out of memory at 2048"
+  },
+  {
+   "method": "osmose",
+   "seq_len": 32768,
+   "warmup_steps": 1,
+   "config": {
+    "tile_size": 2048,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.5013,
+   "step_seconds": 62.8806,
+   "stall_ms": 7.666,
+   "transfer_ms": 385.0904,
+   "overlap_efficiency": 0.9801,
+   "pinned_host_gib": 0.8438,
+   "status": "OK",
+   "tokens_per_sec": 521.1144,
+   "stall_pct_of_step": 0.0122,
+   "peak_vram_gib": 5.1664,
+   "host_rss_peak_gib": 2.7067
+  },
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 131072,
+   "status": "not run: out of memory at 4096"
+  },
+  {
+   "method": "save_on_cpu",
+   "seq_len": 131072,
+   "status": "not run: out of memory at 2048"
+  },
+  {
+   "method": "osmose",
+   "seq_len": 131072,
+   "warmup_steps": 0,
+   "config": {
+    "tile_size": 4096,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 2,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.5192,
+   "step_seconds": 449.0012,
+   "stall_ms": 30.1988,
+   "transfer_ms": 1499.4543,
+   "overlap_efficiency": 0.9799,
+   "pinned_host_gib": 3.375,
+   "status": "OK",
+   "tokens_per_sec": 291.919,
+   "stall_pct_of_step": 0.0067,
+   "peak_vram_gib": 5.7296,
+   "host_rss_peak_gib": 6.0808
+  },
+  {
+   "method": "stock_checkpointing",
+   "seq_len": 262144,
+   "status": "not run: out of memory at 4096"
+  },
+  {
+   "method": "save_on_cpu",
+   "seq_len": 262144,
+   "status": "not run: out of memory at 2048"
+  },
+  {
+   "method": "osmose",
+   "seq_len": 262144,
+   "warmup_steps": 0,
+   "config": {
+    "tile_size": 4096,
+    "head_tile_size": 1024,
+    "q_heads_per_chunk": 1,
+    "checkpoint_stride": 4
+   },
+   "loss": 12.5589,
+   "step_seconds": 1609.484,
+   "stall_ms": 60.2445,
+   "transfer_ms": 2985.9719,
+   "overlap_efficiency": 0.9798,
+   "pinned_host_gib": 6.75,
+   "status": "OK",
+   "tokens_per_sec": 162.8746,
+   "stall_pct_of_step": 0.0037,
+   "peak_vram_gib": 6.4822,
+   "host_rss_peak_gib": 10.5811
+  }
+ ],
+ "notes": "One process per cell. Lengths 512 and 1,024 ran in a second invocation. stall_ms for osmose is GPU-clock time the compute stream waited for a copy; for save_on_cpu it is the summed duration of its copies, which run on the compute stream. Host memory capped at 12 GiB resident; peak GPU memory is for forward and backward only (no optimizer state)."
+}

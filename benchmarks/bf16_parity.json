@@ -1,0 +1,153 @@
+{
+ "schema": "osmose_bf16_parity_v1",
+ "gpu": "NVIDIA GeForce RTX 3060 Ti",
+ "torch": "2.15.0+cu132",
+ "model": "tiny sandwich-norm gated-attention decoder, 4 layers (3 sliding RoPE + 1 full NoPE), LoRA r8 on 56 tensors",
+ "osmose_tiled": {
+  "tile_size": 512,
+  "q_heads_per_chunk": 2
+ },
+ "lengths": {
+  "1024": {
+   "fp32_osmose_vs_stock": {
+    "global_cos": 0.9999999999707834,
+    "max_abs": 1.9790604710578918e-07,
+    "rel_l2": 7.642411388024683e-06,
+    "num_tensors": 56
+   },
+   "bf16_stock_vs_fp32": {
+    "global_cos": 0.9717373885560897,
+    "max_abs": 0.006341634783893824,
+    "rel_l2": 0.2373130430099409,
+    "num_tensors": 56
+   },
+   "bf16_osmose_tiled_vs_bf16_stock": {
+    "global_cos": 0.9997525895014951,
+    "max_abs": 0.0005883327685296535,
+    "rel_l2": 0.02226051436473999,
+    "num_tensors": 56
+   },
+   "bf16_osmose_tiled_vs_fp32": {
+    "global_cos": 0.97180642236761,
+    "max_abs": 0.006528893020004034,
+    "rel_l2": 0.23708817117997388,
+    "num_tensors": 56
+   },
+   "bf16_osmose_untiled_vs_bf16_stock": {
+    "global_cos": 0.9998703052559638,
+    "max_abs": 0.00038785755168646574,
+    "rel_l2": 0.016110986624403523,
+    "num_tensors": 56
+   },
+   "bf16_osmose_untiled_vs_fp32": {
+    "global_cos": 0.971845518037401,
+    "max_abs": 0.006383300293236971,
+    "rel_l2": 0.23689027096036147,
+    "num_tensors": 56
+   },
+   "layer_output_elements_differing_tiled": [
+    1,
+    0,
+    0,
+    85652
+   ],
+   "layer_output_elements_differing_untiled": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "layer_output_elements": 262144,
+   "gemm_rows_0_255_differing_by_call_height": {
+    "256": 0,
+    "512": 18,
+    "1024": 18
+   },
+   "gates": {
+    "fp32_max_abs_below_1e-6": true,
+    "untiled_bf16_bit_identical_forward": true,
+    "untiled_bf16_cos_vs_stock_above_0.9995": true,
+    "tiled_bf16_error_within_2x_stock_error": true
+   }
+  },
+  "2048": {
+   "fp32_osmose_vs_stock": {
+    "global_cos": 0.9999999998300894,
+    "max_abs": 3.039604052901268e-07,
+    "rel_l2": 1.8434048697210913e-05,
+    "num_tensors": 56
+   },
+   "bf16_stock_vs_fp32": {
+    "global_cos": 0.9698465386665579,
+    "max_abs": 0.004167589824646711,
+    "rel_l2": 0.24602549304403995,
+    "num_tensors": 56
+   },
+   "bf16_osmose_tiled_vs_bf16_stock": {
+    "global_cos": 0.998749814242177,
+    "max_abs": 0.0007505873218178749,
+    "rel_l2": 0.05000124370152249,
+    "num_tensors": 56
+   },
+   "bf16_osmose_tiled_vs_fp32": {
+    "global_cos": 0.9695878009774064,
+    "max_abs": 0.004354651086032391,
+    "rel_l2": 0.2470643965733687,
+    "num_tensors": 56
+   },
+   "bf16_osmose_untiled_vs_bf16_stock": {
+    "global_cos": 0.9998609470912446,
+    "max_abs": 0.00028385233599692583,
+    "rel_l2": 0.016676993897168084,
+    "num_tensors": 56
+   },
+   "bf16_osmose_untiled_vs_fp32": {
+    "global_cos": 0.9697980507871877,
+    "max_abs": 0.004223050083965063,
+    "rel_l2": 0.2462300152205061,
+    "num_tensors": 56
+   },
+   "layer_output_elements_differing_tiled": [
+    5524,
+    4265,
+    3047,
+    3459
+   ],
+   "layer_output_elements_differing_untiled": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "layer_output_elements": 524288,
+   "gemm_rows_0_255_differing_by_call_height": {
+    "256": 0,
+    "512": 17,
+    "1024": 17,
+    "2048": 0
+   },
+   "gates": {
+    "fp32_max_abs_below_1e-6": true,
+    "untiled_bf16_bit_identical_forward": true,
+    "untiled_bf16_cos_vs_stock_above_0.9995": true,
+    "tiled_bf16_error_within_2x_stock_error": true
+   }
+  }
+ },
+ "control_qk_scale_1": {
+  "seq_len": 2048,
+  "bf16_stock_vs_fp32": {
+   "global_cos": 0.9998273341818212,
+   "max_abs": 4.445496597327292e-05,
+   "rel_l2": 0.01861380397458367,
+   "num_tensors": 56
+  },
+  "bf16_osmose_tiled_vs_bf16_stock": {
+   "global_cos": 0.999904473053106,
+   "max_abs": 3.163874498568475e-05,
+   "rel_l2": 0.013825156196566941,
+   "num_tensors": 56
+  }
+ },
+ "passed": true
+}

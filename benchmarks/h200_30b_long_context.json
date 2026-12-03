@@ -1,0 +1,200 @@
+{
+ "schema": "osmose_h200_30b_long_context_v1",
+ "model_id": "meta-models/Muse-Glimmer-30B",
+ "model": {
+  "params_total": 29776626688,
+  "params_trainable_lora": 95846400,
+  "num_layers": 52,
+  "load_seconds": 9.3,
+  "weights_vram_gib": 55.88
+ },
+ "hardware": {
+  "device_name": "NVIDIA H200",
+  "total_vram_gib": 139.8,
+  "torch": "2.11.0+cu130",
+  "cuda": "13.0",
+  "num_gpus": 1
+ },
+ "attn_backend": "flash_attention_2",
+ "context_parallel": 1,
+ "nproc": 1,
+ "batch": 1,
+ "checkpoint_stride": 6,
+ "jobs": [
+  {
+   "running_seconds": 657,
+   "scope": "kernel check, tiny parity, stock probe, 65K x3, 262K"
+  },
+  {
+   "running_seconds": 1020,
+   "scope": "524,288 x1"
+  }
+ ],
+ "fa_kernel_check_h200": {
+  "sliding_2048": {
+   "cos_out_dq_dk_dv": [
+    0.999998,
+    0.999997,
+    0.999996,
+    0.999996
+   ],
+   "max_abs_out": 0.0077517032623291016,
+   "passed": true
+  },
+  "full_causal": {
+   "cos_out_dq_dk_dv": [
+    0.999998,
+    0.999997,
+    0.999996,
+    0.999996
+   ],
+   "max_abs_out": 0.007861137390136719,
+   "passed": true
+  }
+ },
+ "tiny_muse_bf16_parity_fa2": {
+  "passed": false,
+  "detail": "Muse tiny global cos_sim too low: {'num_grad_tensors': 56, 'max_abs_diff': 0.0024409303441643715, 'worst_param': 'base_model.model.model.language_model.layers.0.self_attn.k_proj.lora_B.default.weight', 'min_param_cos_sim': 0.9939877072321139, 'global_cos_sim': 0.9949747953683873, 'lora_A_max_abs_diff': 0.0011081909760832787, 'lora_B_max_abs_diff': 0.0024409303441643715}"
+ },
+ "stock_probe": {
+  "seq_len": 65536,
+  "status": "OOM",
+  "peak_vram_gib": 129.27,
+  "seconds_to_oom": 20.1,
+  "error": "CUDA out of memory. Tried to allocate 24.66 GiB. GPU 0 has a total capacity of 139.80 GiB of which 9.64 GiB is free. Including non-PyTorch memory, this process has 130.15 GiB memory in use. Of the allocated memory 129.27"
+ },
+ "time_prediction_s_1048576_on_h200": 3176,
+ "engine_ladder": [
+  {
+   "seq_len": 65536,
+   "status": "OK",
+   "config": {
+    "tile_size": 16384,
+    "head_tile_size": 2048,
+    "q_heads_per_chunk": 16,
+    "checkpoint_stride": 6
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 13.1096,
+     "grad_norm": 3.01137,
+     "step_seconds": 62.1,
+     "fwd_seconds": 16.5,
+     "bwd_seconds": 45.4,
+     "tokens_per_sec": 1055.1,
+     "peak_vram_allocated_gib": 70.05,
+     "peak_vram_reserved_gib": 72.37,
+     "pinned_host_gib": 10.56,
+     "host_rss_peak_gib": 58.5,
+     "cgroup_mem_peak_gib": 71.40657043457031,
+     "d2h_ms": 718.9,
+     "h2d_ms": 849.9,
+     "stall_ms": 363.8,
+     "overlap_efficiency": 0.7681
+    },
+    {
+     "step": 2,
+     "loss": 13.23355,
+     "grad_norm": 5.13534,
+     "step_seconds": 58.3,
+     "fwd_seconds": 12.5,
+     "bwd_seconds": 45.8,
+     "tokens_per_sec": 1124.1,
+     "peak_vram_allocated_gib": 70.77,
+     "peak_vram_reserved_gib": 72.56,
+     "pinned_host_gib": 10.56,
+     "host_rss_peak_gib": 58.5,
+     "cgroup_mem_peak_gib": 71.40671157836914,
+     "d2h_ms": 713.8,
+     "h2d_ms": 863.6,
+     "stall_ms": 371.1,
+     "overlap_efficiency": 0.7647
+    },
+    {
+     "step": 3,
+     "loss": 12.93809,
+     "grad_norm": 6.22676,
+     "step_seconds": 58.5,
+     "fwd_seconds": 12.4,
+     "bwd_seconds": 46.1,
+     "tokens_per_sec": 1120.6,
+     "peak_vram_allocated_gib": 70.77,
+     "peak_vram_reserved_gib": 72.37,
+     "pinned_host_gib": 10.56,
+     "host_rss_peak_gib": 58.5,
+     "cgroup_mem_peak_gib": 71.4068832397461,
+     "d2h_ms": 769.8,
+     "h2d_ms": 853.0,
+     "stall_ms": 368.1,
+     "overlap_efficiency": 0.7732
+    }
+   ]
+  },
+  {
+   "seq_len": 262144,
+   "status": "OK",
+   "config": {
+    "tile_size": 16384,
+    "head_tile_size": 2048,
+    "q_heads_per_chunk": 16,
+    "checkpoint_stride": 6
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 12.46411,
+     "grad_norm": 1.65778,
+     "step_seconds": 330.2,
+     "fwd_seconds": 77.5,
+     "bwd_seconds": 251.0,
+     "tokens_per_sec": 794.0,
+     "peak_vram_allocated_gib": 89.0,
+     "peak_vram_reserved_gib": 91.25,
+     "pinned_host_gib": 42.25,
+     "host_rss_peak_gib": 58.5,
+     "cgroup_mem_peak_gib": 113.74283599853516,
+     "d2h_ms": 2805.3,
+     "h2d_ms": 3392.7,
+     "stall_ms": 65.8,
+     "overlap_efficiency": 0.9894
+    }
+   ]
+  },
+  {
+   "seq_len": 524288,
+   "status": "OK",
+   "config": {
+    "tile_size": 16384,
+    "head_tile_size": 2048,
+    "q_heads_per_chunk": 16,
+    "checkpoint_stride": 6
+   },
+   "steps": [
+    {
+     "step": 1,
+     "loss": 13.08157,
+     "grad_norm": 2.90319,
+     "step_seconds": 896.3,
+     "fwd_seconds": 201.1,
+     "bwd_seconds": 691.6,
+     "tokens_per_sec": 585.0,
+     "peak_vram_allocated_gib": 119.22,
+     "peak_vram_reserved_gib": 122.44,
+     "pinned_host_gib": 84.5,
+     "host_rss_peak_gib": 87.16,
+     "cgroup_mem_peak_gib": 142.60610580444336,
+     "d2h_ms": 5592.6,
+     "h2d_ms": 6780.6,
+     "stall_ms": 130.8,
+     "overlap_efficiency": 0.9894
+    }
+   ]
+  }
+ ],
+ "tokens_1048576": {
+  "status": "not_run",
+  "reason": "predicted 3176 s on 1x H200 with peak VRAM near the 140 GiB limit; over budget"
+ },
+ "source_sha256": "5f25db7daf646ec26695ab8a81012192d020e705ecfda4f7cfbcefcce4258453"
+}
