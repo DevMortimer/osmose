@@ -1,0 +1,133 @@
+#+BEGIN_CENTER
+/Teaching a tiny desk to hold a whole library without slowing down./
+#+END_CENTER
+#+TITLE: osmose
+#+OPTIONS: toc:nil num:nil
+
+Train a language model on one very long sequence with one GPU. osmose keeps each layer's activations in ordinary host RAM and slides them back onto the GPU just before the backward pass needs them, while the GPU is busy with attention.
+
+* The idea in plain words
+
+A GPU is a tiny desk. Training on a long document means spreading every page of the document across that desk for every layer of the model, and a regular 8 GB card runs out of room after a few pages: stock PyTorch stops at about 2,000 tokens. Frontier labs solve long-horizon training by renting a bigger room: clusters of GPUs costing around 250,000 USD that split one sequence across many cards (Ring Attention, context parallelism). A solo developer or a small team with one GPU is locked out at 2K to 4K tokens.
+
+osmose is a silent assistant sitting beside your tiny desk. The pages you are not reading right now go on a cheap shelf, the motherboard RAM. While the GPU is busy reading attention for one layer, the assistant slides the next layer's page over. Reading attention takes longer and longer as the document grows, much faster than the page grows, so past a short length the assistant is always done before you look up. On an 8 GB RTX 3060 Ti the GPU spent about 98% of the copy time computing instead of waiting.
+
+* What it measured
+
+| GPU | Model | Tokens | Peak GPU memory | Host RAM pinned | Copy time hidden | Step |
+|-----+-------+--------+-----------------+-----------------+------------------+------|
+| RTX 3060 Ti 8 GB | Qwen2.5-1.5B, LoRA r16 | 262,144 | 7.27 GiB | 6.75 GiB | 97.98% | 1,614 s |
+| H200 | 30B vision-language model (52 layers), LoRA r16 | 262,144 | 89.00 GiB | 42.25 GiB | 98.94% | 330 s |
+| H200 | same 30B model | 524,288 | 119.22 GiB | 84.50 GiB | 98.94% | 896 s |
+
+One process, batch 1, no context parallelism. On the same cards stock PyTorch with gradient checkpointing runs out of GPU memory at 4,096 tokens (RTX 3060 Ti) and 65,536 tokens (H200). Copy time hidden is 1 minus the time the GPU waited for a copy, divided by the time the copies took; these three rows used the host-side wait as the waiting time, which can only overstate it. Receipts: [[file:benchmarks/rtx3060ti_262k.json][rtx3060ti_262k.json]], [[file:benchmarks/h200_30b_long_context.json][h200_30b_long_context.json]].
+
+** Head to head on one 8 GB card
+
+Qwen2.5-1.5B, LoRA r16 on all linear layers, bf16, one RTX 3060 Ti (8 GB, PCIe Gen4), one process per cell, host RAM capped at 12 GiB of a 15 GiB machine. PCIe stall is GPU-clock time the GPU waited for a copy, as a share of the step.
+
+| Tokens | Stock + checkpointing | save_on_cpu(pin_memory=True) | osmose step | osmose tok/s | osmose peak GPU | osmose PCIe stall | copies hidden |
+|--------+-----------------------+------------------------------+-------------+--------------+-----------------+-------------------+---------------|
+| 512 | 0.30 s, 3.86 GiB | 1.19 s, 3.81 GiB, 80% waiting | 1.00 s | 512.2 | 3.96 GiB | 0.0109% | 98.48% |
+| 1,024 | 0.59 s, 4.77 GiB | host RAM over 12 GiB | 1.57 s | 652.0 | 4.98 GiB | 0.0156% | 98.22% |
+| 2,048 | 1.17 s, 6.60 GiB | host RAM over 12 GiB | 2.99 s | 684.4 | 4.99 GiB | 0.0169% | 98.14% |
+| 4,096 | GPU out of memory | not run | 6.11 s | 670.8 | 5.00 GiB | 0.0171% | 98.07% |
+| 8,192 | not run | not run | 12.74 s | 643.2 | 5.03 GiB | 0.0150% | 98.19% |
+| 32,768 | not run | not run | 62.88 s | 521.1 | 5.17 GiB | 0.0122% | 98.01% |
+| 131,072 | not run | not run | 449.00 s | 291.9 | 5.73 GiB | 0.0067% | 97.99% |
+| 262,144 | not run | not run | 1,609.48 s | 162.9 | 6.48 GiB | 0.0037% | 97.98% |
+
+Stock fits 2,048 tokens. PyTorch's =save_on_cpu= copies every tensor autograd saves, so it hits the host-RAM wall instead and spends most of its step copying. osmose runs every length, and its GPU waits for PCIe less than 0.02% of the step at every one: the curve is flat because on this card the crossover sits below 512 tokens. The 2% that never hides is one copy, the first of the backward pass, which follows the LM head with nothing to overlap. At short lengths osmose is slower than stock (2.99 s against 1.17 s at 2,048 tokens): recomputation and head chunking cost compute. Receipt: [[file:benchmarks/crossover_8gb.json][crossover_8gb.json]].
+
+* The quadratic crossover
+
+Per layer, the backward pass needs that layer's input activation back from host RAM: S x hidden x 2 bytes for S tokens in bf16. The copy is linear in S. osmose starts it at the moment this layer's attention backward begins, and attention costs time quadratic in S. Write W for host-to-GPU bandwidth, F for attention throughput and d for the attention width (heads x head size). The copy hides completely once
+
+#+BEGIN_EXAMPLE
+S x hidden x 2 / W  <=  5 x S^2 x d / F        (causal attention backward is about 5 S^2 d operations)
+L* = 2 x hidden x F / (5 x d x W)             (about 0.4 F / W tokens when hidden = d)
+#+END_EXAMPLE
+
+Past L* the transfer disappears behind compute, and it stays hidden at every longer length because the compute side grows with S^2 and the copy with S. A slower link raises L*: PCIe Gen3 x16 moves about half of Gen4 x16, so L* doubles. A faster GPU raises it too: by its host-wait figures the H200 crossed between 65,536 tokens (76.8% hidden) and 262,144 tokens (98.94%), where the 8 GB card was already at its plateau at 512 tokens. The last 1% to 2% that never hides is the first copy of the backward pass and the last of the forward, which have nothing to overlap with.
+
+* How it works
+
+1. *Sequence tiling.* Norms, projections, the MLP and the LM head run on tiles of =tile_size= rows. The LM head never holds more than =head_tile_size= rows of logits.
+2. *Head chunking.* Attention runs one KV head and =q_heads_per_chunk= query heads at a time over the whole sequence, through FlashAttention 2 or 4 when installed and PyTorch SDPA otherwise. Sliding-window layers use the same window as the model.
+3. *Host streaming.* One layer-boundary activation per =checkpoint_stride= layers is copied to pinned host RAM on a separate CUDA stream during the forward. The backward recomputes each block from its checkpoint and pulls the next layer's input back one layer ahead.
+4. *Exact gradients.* Tiles split rows and chunks split heads, so nothing is approximated: in float32 every LoRA gradient matches stock autograd within 4e-7 (tests and receipts).
+
+* Python
+
+#+BEGIN_SRC python
+import torch
+import osmose
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM
+
+base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-1.5B", dtype="bfloat16").cuda()
+model = get_peft_model(base, LoraConfig(r=16, lora_alpha=32, target_modules="all-linear", task_type="CAUSAL_LM"))
+engine = osmose.wrap_model(model, tile_size=4096, head_tile_size=1024, q_heads_per_chunk=1, checkpoint_stride=4)
+
+optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4)
+metrics = engine.step(input_ids, labels)   # one exact forward and backward; gradients land in .grad
+optimizer.step()
+optimizer.zero_grad()
+print(metrics.loss, metrics.peak_vram_gib, metrics.overlap_efficiency)
+#+END_SRC
+
+=engine.step= takes =input_ids= and =labels= of shape =[1, S]= (=-100= marks positions without a loss) and returns =StepMetrics=: loss, step, forward and backward seconds, peak GPU memory, pinned host memory, copy times, stall time and the hidden share. =OsmoseStreamer= is the host-RAM streamer on its own, for other training loops.
+
+* Reproduce 262,144 tokens on an 8 GB GPU
+
+#+BEGIN_SRC sh
+pip install -e . transformers peft
+huggingface-cli download Qwen/Qwen2.5-1.5B
+python benchmarks/repro_8gb_262k.py
+#+END_SRC
+
+It prints the GPU memory in use every 30 seconds. On an RTX 3060 Ti it stays flat near 7 GiB for the whole step, then prints the step's loss, gradient norm, peak memory and the hidden share. It needs about 11 GiB of free host RAM. =benchmarks/crossover_8gb.py= reruns the head-to-head table.
+
+* bf16 numerical forensics
+
+A bf16 parity gate once failed on a tiny 4-layer sandwich-norm model: osmose's gradients agreed with stock bf16 at a cosine of 0.9950 on an H200 with FlashAttention 2, under a 0.998 gate. The suspects were a bf16 cast, a RoPE difference or a residual order. None of them was it. Rerun on the RTX 3060 Ti with a float32 reference added:
+
+| Comparison (global gradient cosine, 56 LoRA tensors) | 1,024 tokens | 2,048 tokens |
+|------------------------------------------------------+--------------+--------------|
+| bf16 stock vs float32 | 0.97174 | 0.96985 |
+| bf16 osmose, 512-row tiles, vs bf16 stock | 0.99975 | 0.99875 |
+| bf16 osmose, 512-row tiles, vs float32 | 0.97181 | 0.96959 |
+| bf16 osmose, one tile, vs bf16 stock | 0.99987 | 0.99986 |
+
+1. *Stock bf16 is itself far from float32* (about 0.97). The toy's query is RMS-normalized and scaled by 3.87, so attention logits reach about 31 and one rounding step can move a whole attention row.
+2. *Untiled, osmose is exact.* With one tile its bf16 forward pass is bit-identical to stock at every layer, and its gradients agree at 0.9999 or better.
+3. *Tiled, the gap is cuBLAS, not osmose.* The same 256 rows of a bf16 matrix multiply come out different in 17 of 131,072 outputs when the call holds 512 rows instead of 2,048: the library picks its kernel, and its order of additions, from the call's shape. The sharp softmax amplifies those single-rounding flips. With a softer query scale of 1.0 the tiled run agrees with stock at 0.99990.
+4. *Against float32, tiled osmose is no worse than stock* (error ratio 1.00).
+
+So the gate changed, not the code: osmose now passes FlashAttention's own test rule (its error against a float32 reference is at most twice stock bf16's), plus float32 differences below 1e-6, a bit-identical untiled bf16 forward, and an untiled bf16 cosine above 0.9995. Rerun with =python benchmarks/bf16_parity.py= (needs a transformers build that ships the 30B model's sandwich-norm classes); receipt: [[file:benchmarks/bf16_parity.json][bf16_parity.json]].
+
+* Boundaries
+
+- *LoRA and full fine-tuning.* osmose removes activation memory, not weight or optimizer memory. LoRA keeps the base weights frozen in bf16 (2 bytes per parameter) and adds a few million trainable ones. Full fine-tuning with AdamW in mixed precision needs about 16 bytes per parameter (bf16 weights and gradients, float32 master copy and two moments) before a single activation. QLoRA (4-bit base weights) is not supported: the pre-norm attention path slices =o_proj= by input columns and needs a dense weight.
+- *What fits.* Weights plus a few full-length activations (S x hidden x 2 bytes each) plus one attention head chunk must fit on the GPU. Measured: LoRA on a 1.5B model to 262,144 tokens in 8 GB, and LoRA on a 30B model to 524,288 tokens on one H200 (139.8 GiB). By the same arithmetic, untested: LoRA on a 7B or 8B model (about 16 GB of bf16 weights) fits a 24 GB card at long context; full fine-tuning fits about 0.3B parameters in 8 GB, 1B in 24 GB and 7B in 140 GB.
+- *Host RAM.* Pinned host memory is (layers / checkpoint_stride + checkpoint_stride - 2) x S x hidden x 2 bytes: 6.75 GiB for 28 layers, stride 4, 262,144 tokens and hidden 1,536. Pinned memory cannot be swapped, so leave headroom.
+- *PCIe generation.* L* scales with 1 / W. A Gen3 x16 slot or a card on a x8 link roughly doubles it; at lengths past L* the speed is the same.
+- *Full and sliding-window attention.* Only full-attention layers are quadratic. A sliding-window layer of window w costs time linear in S, so its copy hides under the layer's projections and MLP, which on today's GPUs are already longer than the copy; the quadratic crossover argument applies to the full layers.
+- *Scope.* One sequence per step (batch 1), causal masks only (no padding or document masks inside the sequence), Llama-style decoders (Llama, Qwen2, Qwen3) and sandwich-norm decoders with a gated attention output. Throughput is lower than stock at short lengths, where stock fits: recomputation and head chunking cost compute.
+
+* Companion
+
+hastega, the sibling repository, turns Parquet text into packed token sequences; osmose trains on them. Together they are a single-workstation stack from raw text to long-context fine-tuning.
+
+* Tests
+
+#+BEGIN_SRC sh
+pip install -e ".[test]"
+pytest
+#+END_SRC
+
+The tests run on CPU: float32 gradient parity against stock autograd for Qwen2 and Qwen3 with and without LoRA, sliding-window attention against a masked softmax, the streamer's host round trip, and the receipts behind the numbers above.
+
+* License
+
+Apache-2.0. Copyright 2026 Ryan Joshua Z. Gapac.
