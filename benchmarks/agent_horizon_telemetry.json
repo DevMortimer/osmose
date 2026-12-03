@@ -1,0 +1,394 @@
+{
+  "schema_version": 1,
+  "method": {
+    "chars_per_token": 4
+  },
+  "scan": {
+    "files_total": 5426,
+    "files_real": 5417,
+    "files_empty": 9,
+    "bytes_scanned": 9211110508,
+    "gb_scanned": 9.211,
+    "bad_lines": 0
+  },
+  "sources": {
+    "pi": {
+      "sessions_total": 3030,
+      "sessions_real": 3027,
+      "sessions_empty": 3,
+      "bytes": {
+        "p50": 364403,
+        "p75": 710581,
+        "p90": 1274767,
+        "p95": 2384038,
+        "p99": 12339459,
+        "max": 66415169
+      },
+      "turns": {
+        "p50": 36,
+        "p75": 75,
+        "p90": 130,
+        "p95": 183,
+        "p99": 336,
+        "max": 1443
+      },
+      "est_tokens": {
+        "p50": 60252,
+        "p75": 117180,
+        "p90": 183225,
+        "p95": 235412,
+        "p99": 361523,
+        "max": 1819553
+      },
+      "peak_ctx": {
+        "p50": 132188,
+        "p75": 216483,
+        "p90": 314375,
+        "p95": 385624,
+        "p99": 512154,
+        "max": 976205
+      },
+      "sessions_with_usage": 2606,
+      "turns_total": 167139,
+      "tool_calls_total": 162469,
+      "assistant_chars_total": 334625823,
+      "est_tokens_total": 235822821,
+      "horizons": [
+        {
+          "tokens": 2048,
+          "sessions_covered": 882,
+          "sessions_exceeding": 2145,
+          "sessions_covered_pct": 29.1378,
+          "sessions_exceeding_pct": 70.8622,
+          "turns_covered": 1839,
+          "turns_covered_pct": 1.1003,
+          "peak_ctx_exceeding": 2606,
+          "peak_ctx_exceeding_pct": 100.0
+        },
+        {
+          "tokens": 8192,
+          "sessions_covered": 981,
+          "sessions_exceeding": 2046,
+          "sessions_covered_pct": 32.4083,
+          "sessions_exceeding_pct": 67.5917,
+          "turns_covered": 6601,
+          "turns_covered_pct": 3.9494,
+          "peak_ctx_exceeding": 2415,
+          "peak_ctx_exceeding_pct": 92.6708
+        },
+        {
+          "tokens": 32768,
+          "sessions_covered": 1197,
+          "sessions_exceeding": 1830,
+          "sessions_covered_pct": 39.5441,
+          "sessions_exceeding_pct": 60.4559,
+          "turns_covered": 32917,
+          "turns_covered_pct": 19.6944,
+          "peak_ctx_exceeding": 2025,
+          "peak_ctx_exceeding_pct": 77.7053
+        },
+        {
+          "tokens": 131072,
+          "sessions_covered": 2399,
+          "sessions_exceeding": 628,
+          "sessions_covered_pct": 79.2534,
+          "sessions_exceeding_pct": 20.7466,
+          "turns_covered": 120010,
+          "turns_covered_pct": 71.8025,
+          "peak_ctx_exceeding": 1312,
+          "peak_ctx_exceeding_pct": 50.3454
+        },
+        {
+          "tokens": 262144,
+          "sessions_covered": 2931,
+          "sessions_exceeding": 96,
+          "sessions_covered_pct": 96.8285,
+          "sessions_exceeding_pct": 3.1715,
+          "turns_covered": 154304,
+          "turns_covered_pct": 92.3208,
+          "peak_ctx_exceeding": 440,
+          "peak_ctx_exceeding_pct": 16.8841
+        },
+        {
+          "tokens": 524288,
+          "sessions_covered": 3013,
+          "sessions_exceeding": 14,
+          "sessions_covered_pct": 99.5375,
+          "sessions_exceeding_pct": 0.4625,
+          "turns_covered": 162507,
+          "turns_covered_pct": 97.2287,
+          "peak_ctx_exceeding": 12,
+          "peak_ctx_exceeding_pct": 0.4605
+        }
+      ],
+      "tools": {
+        "tool_errors": 5069,
+        "error_rate_pct": 3.12,
+        "err_next_ok": 4461,
+        "err_recovered": 5012,
+        "err_stalled": 57,
+        "next_ok_pct": 88.0055,
+        "recovered_pct": 98.8755,
+        "stalled_pct": 1.1245,
+        "sessions_with_error": 1444,
+        "sessions_with_error_pct": 47.704,
+        "sessions_ended_on_read_only": 16,
+        "sessions_ended_on_read_only_pct": 0.5286
+      }
+    },
+    "claude": {
+      "sessions_total": 2396,
+      "sessions_real": 2390,
+      "sessions_empty": 6,
+      "bytes": {
+        "p50": 1237458,
+        "p75": 2843827,
+        "p90": 6704936,
+        "p95": 11254723,
+        "p99": 23907691,
+        "max": 42561087
+      },
+      "turns": {
+        "p50": 54,
+        "p75": 107,
+        "p90": 197,
+        "p95": 260,
+        "p99": 359,
+        "max": 537
+      },
+      "est_tokens": {
+        "p50": 71023,
+        "p75": 121308,
+        "p90": 176448,
+        "p95": 217280,
+        "p99": 334921,
+        "max": 763702
+      },
+      "peak_ctx": {
+        "p50": 148363,
+        "p75": 247690,
+        "p90": 348750,
+        "p95": 413725,
+        "p99": 555955,
+        "max": 974216
+      },
+      "sessions_with_usage": 2387,
+      "turns_total": 188201,
+      "tool_calls_total": 186940,
+      "assistant_chars_total": 297791242,
+      "est_tokens_total": 202992942,
+      "horizons": [
+        {
+          "tokens": 2048,
+          "sessions_covered": 40,
+          "sessions_exceeding": 2350,
+          "sessions_covered_pct": 1.6736,
+          "sessions_exceeding_pct": 98.3264,
+          "turns_covered": 356,
+          "turns_covered_pct": 0.1892,
+          "peak_ctx_exceeding": 2387,
+          "peak_ctx_exceeding_pct": 100.0
+        },
+        {
+          "tokens": 8192,
+          "sessions_covered": 319,
+          "sessions_exceeding": 2071,
+          "sessions_covered_pct": 13.3473,
+          "sessions_exceeding_pct": 86.6527,
+          "turns_covered": 5205,
+          "turns_covered_pct": 2.7657,
+          "peak_ctx_exceeding": 2266,
+          "peak_ctx_exceeding_pct": 94.9309
+        },
+        {
+          "tokens": 32768,
+          "sessions_covered": 669,
+          "sessions_exceeding": 1721,
+          "sessions_covered_pct": 27.9916,
+          "sessions_exceeding_pct": 72.0084,
+          "turns_covered": 38025,
+          "turns_covered_pct": 20.2045,
+          "peak_ctx_exceeding": 2047,
+          "peak_ctx_exceeding_pct": 85.7562
+        },
+        {
+          "tokens": 131072,
+          "sessions_covered": 1871,
+          "sessions_exceeding": 519,
+          "sessions_covered_pct": 78.2845,
+          "sessions_exceeding_pct": 21.7155,
+          "turns_covered": 151525,
+          "turns_covered_pct": 80.5123,
+          "peak_ctx_exceeding": 1306,
+          "peak_ctx_exceeding_pct": 54.713
+        },
+        {
+          "tokens": 262144,
+          "sessions_covered": 2323,
+          "sessions_exceeding": 67,
+          "sessions_covered_pct": 97.1967,
+          "sessions_exceeding_pct": 2.8033,
+          "turns_covered": 183453,
+          "turns_covered_pct": 97.4772,
+          "peak_ctx_exceeding": 521,
+          "peak_ctx_exceeding_pct": 21.8266
+        },
+        {
+          "tokens": 524288,
+          "sessions_covered": 2386,
+          "sessions_exceeding": 4,
+          "sessions_covered_pct": 99.8326,
+          "sessions_exceeding_pct": 0.1674,
+          "turns_covered": 188185,
+          "turns_covered_pct": 99.9915,
+          "peak_ctx_exceeding": 44,
+          "peak_ctx_exceeding_pct": 1.8433
+        }
+      ],
+      "tools": {
+        "tool_errors": 6477,
+        "error_rate_pct": 3.4647,
+        "err_next_ok": 5346,
+        "err_recovered": 5929,
+        "err_stalled": 548,
+        "next_ok_pct": 82.5382,
+        "recovered_pct": 91.5393,
+        "stalled_pct": 8.4607,
+        "sessions_with_error": 1754,
+        "sessions_with_error_pct": 73.3891,
+        "sessions_ended_on_read_only": 3,
+        "sessions_ended_on_read_only_pct": 0.1255
+      }
+    },
+    "all": {
+      "sessions_total": 5426,
+      "sessions_real": 5417,
+      "sessions_empty": 9,
+      "bytes": {
+        "p50": 564930,
+        "p75": 1416852,
+        "p90": 3875765,
+        "p95": 7618466,
+        "p99": 21259152,
+        "max": 66415169
+      },
+      "turns": {
+        "p50": 43,
+        "p75": 88,
+        "p90": 160,
+        "p95": 222,
+        "p99": 348,
+        "max": 1443
+      },
+      "est_tokens": {
+        "p50": 65435,
+        "p75": 119146,
+        "p90": 180700,
+        "p95": 226891,
+        "p99": 349423,
+        "max": 1819553
+      },
+      "peak_ctx": {
+        "p50": 138243,
+        "p75": 235447,
+        "p90": 331297,
+        "p95": 402799,
+        "p99": 537184,
+        "max": 976205
+      },
+      "sessions_with_usage": 4993,
+      "turns_total": 355340,
+      "tool_calls_total": 349409,
+      "assistant_chars_total": 632417065,
+      "est_tokens_total": 438815763,
+      "horizons": [
+        {
+          "tokens": 2048,
+          "sessions_covered": 922,
+          "sessions_exceeding": 4495,
+          "sessions_covered_pct": 17.0205,
+          "sessions_exceeding_pct": 82.9795,
+          "turns_covered": 2195,
+          "turns_covered_pct": 0.6177,
+          "peak_ctx_exceeding": 4993,
+          "peak_ctx_exceeding_pct": 100.0
+        },
+        {
+          "tokens": 8192,
+          "sessions_covered": 1300,
+          "sessions_exceeding": 4117,
+          "sessions_covered_pct": 23.9985,
+          "sessions_exceeding_pct": 76.0015,
+          "turns_covered": 11806,
+          "turns_covered_pct": 3.3225,
+          "peak_ctx_exceeding": 4681,
+          "peak_ctx_exceeding_pct": 93.7513
+        },
+        {
+          "tokens": 32768,
+          "sessions_covered": 1866,
+          "sessions_exceeding": 3551,
+          "sessions_covered_pct": 34.4471,
+          "sessions_exceeding_pct": 65.5529,
+          "turns_covered": 70942,
+          "turns_covered_pct": 19.9645,
+          "peak_ctx_exceeding": 4072,
+          "peak_ctx_exceeding_pct": 81.5542
+        },
+        {
+          "tokens": 131072,
+          "sessions_covered": 4270,
+          "sessions_exceeding": 1147,
+          "sessions_covered_pct": 78.8259,
+          "sessions_exceeding_pct": 21.1741,
+          "turns_covered": 271535,
+          "turns_covered_pct": 76.4155,
+          "peak_ctx_exceeding": 2618,
+          "peak_ctx_exceeding_pct": 52.4334
+        },
+        {
+          "tokens": 262144,
+          "sessions_covered": 5254,
+          "sessions_exceeding": 163,
+          "sessions_covered_pct": 96.991,
+          "sessions_exceeding_pct": 3.009,
+          "turns_covered": 337757,
+          "turns_covered_pct": 95.0518,
+          "peak_ctx_exceeding": 961,
+          "peak_ctx_exceeding_pct": 19.2469
+        },
+        {
+          "tokens": 524288,
+          "sessions_covered": 5399,
+          "sessions_exceeding": 18,
+          "sessions_covered_pct": 99.6677,
+          "sessions_exceeding_pct": 0.3323,
+          "turns_covered": 350692,
+          "turns_covered_pct": 98.692,
+          "peak_ctx_exceeding": 56,
+          "peak_ctx_exceeding_pct": 1.1216
+        }
+      ],
+      "tools": {
+        "tool_errors": 11546,
+        "error_rate_pct": 3.3044,
+        "err_next_ok": 9807,
+        "err_recovered": 10941,
+        "err_stalled": 605,
+        "next_ok_pct": 84.9385,
+        "recovered_pct": 94.7601,
+        "stalled_pct": 5.2399,
+        "sessions_with_error": 3198,
+        "sessions_with_error_pct": 59.0364,
+        "sessions_ended_on_read_only": 19,
+        "sessions_ended_on_read_only_pct": 0.3507
+      }
+    }
+  },
+  "accounting": {
+    "files_partition_ok": 1,
+    "horizon_partition_ok": 1,
+    "turn_coverage_monotone": 1,
+    "sources_sum_to_all": 1
+  }
+}

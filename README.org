@@ -39,6 +39,21 @@ Qwen2.5-1.5B, LoRA r16 on all linear layers, bf16, one RTX 3060 Ti (8 GB, PCIe G
 
 Stock fits 2,048 tokens. PyTorch's =save_on_cpu= copies every tensor autograd saves, so it hits the host-RAM wall instead and spends most of its step copying. osmose runs every length, and its GPU waits for PCIe less than 0.02% of the step at every one: the curve is flat because on this card the crossover sits below 512 tokens. The 2% that never hides is one copy, the first of the backward pass, which follows the LM head with nothing to overlap. At short lengths osmose is slower than stock (2.99 s against 1.17 s at 2,048 tokens): recomputation and head chunking cost compute. Receipt: [[file:benchmarks/crossover_8gb.json][crossover_8gb.json]].
 
+** How long real coding sessions are
+
+Session logs of two production command-line coding agents (9.21 GB, 5,417 non-empty sessions, 349,409 tool calls), reduced to integer counters with no text, path or name kept. Tokens are all message text over 4 characters per token, with no compaction. A session fits when all of it fits the ceiling; an assistant turn is covered when everything up to and including it fits.
+
+| Ceiling (tokens) | Where | Sessions that fit | Assistant turns covered |
+|------------------+-------+-------------------+-------------------------|
+| 2,048 | stock, 8 GB | 17.02% | 0.62% |
+| 8,192 | | 24.00% | 3.32% |
+| 32,768 | | 34.45% | 19.96% |
+| 131,072 | | 78.83% | 76.42% |
+| 262,144 | osmose, 8 GB | 96.99% | 95.05% |
+| 524,288 | osmose, one H200 | 99.67% | 98.69% |
+
+The stock 8 GB ceiling is too short for 82.98% of sessions. On the same card osmose covers 153.9 times as many assistant turns. Receipt: [[file:benchmarks/agent_horizon_telemetry.json][agent_horizon_telemetry.json]].
+
 * The quadratic crossover
 
 Per layer, the backward pass needs that layer's input activation back from host RAM: S x hidden x 2 bytes for S tokens in bf16. The copy is linear in S. osmose starts it at the moment this layer's attention backward begins, and attention costs time quadratic in S. Write W for host-to-GPU bandwidth, F for attention throughput and d for the attention width (heads x head size). The copy hides completely once

@@ -1,5 +1,6 @@
 """CPU checks: exact float32 gradient parity with stock autograd, the streamer's host round trip, and the receipts."""
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -109,6 +110,25 @@ def test_receipts_back_the_readme_headlines():
     s = big[524288]["steps"][0]
     assert round(s["overlap_efficiency"] * 100, 2) == 98.94 and s["peak_vram_allocated_gib"] == 119.22
     assert load("h200_30b_long_context.json")["context_parallel"] == 1
+
+
+def test_horizon_receipt_backs_the_readme_table():
+    raw = (ROOT / "benchmarks" / "agent_horizon_telemetry.json").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "ac591dc720534a5a698b320b569442486b2fc1eb62477cfa6c914eaa09d0bc4a"
+    summary = json.loads(raw)
+
+    def leaves(v):
+        v = list(v.values()) if isinstance(v, dict) else v
+        return [x for item in v for x in leaves(item)] if isinstance(v, list) else [v]
+    assert all(isinstance(x, (int, float)) for x in leaves(summary))
+    every = summary["sources"]["all"]
+    assert (every["sessions_real"], every["tool_calls_total"], summary["scan"]["gb_scanned"]) == (5417, 349409, 9.211)
+    readme = (ROOT / "README.org").read_text()
+    for h in every["horizons"]:
+        assert re.search(rf"^\| {h['tokens']:,} \|[^|]*\| {h['sessions_covered_pct']:.2f}% \| {h['turns_covered_pct']:.2f}% \|$", readme, re.M), h["tokens"]
+    by = {h["tokens"]: h for h in every["horizons"]}
+    assert f"too short for {by[2048]['sessions_exceeding_pct']:.2f}% of sessions" in readme
+    assert f"{by[262144]['turns_covered'] / by[2048]['turns_covered']:.1f} times as many assistant turns" in readme
 
 
 def test_repository_text_is_clean():
