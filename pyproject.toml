@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "osmose"
+version = "0.1.0"
+description = "Train one very long sequence on one GPU by streaming layer activations through pinned host RAM"
+readme = { file = "README.org", content-type = "text/plain" }
+license = { text = "Apache-2.0" }
+authors = [{ name = "Ryan Joshua Z. Gapac" }]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.5"]
+
+[project.optional-dependencies]
+hf = ["transformers>=4.50", "peft>=0.14"]
+test = ["pytest", "transformers>=4.50", "peft>=0.14"]
+
+[tool.setuptools]
+packages = ["osmose"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

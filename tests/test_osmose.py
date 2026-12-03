@@ -1,0 +1,123 @@
+"""CPU checks: exact float32 gradient parity with stock autograd, the streamer's host round trip, and the receipts."""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import osmose
+from osmose.streamer import OsmoseStreamer, run_attention_bshd
+
+ROOT = Path(__file__).resolve().parents[1]
+transformers = pytest.importorskip("transformers")
+peft = pytest.importorskip("peft")
+
+
+def tiny(kind: str, lora: bool):
+    torch.manual_seed(0)
+    common = dict(vocab_size=512, hidden_size=64, intermediate_size=128, num_hidden_layers=5, num_attention_heads=8,
+                  num_key_value_heads=2, tie_word_embeddings=False)
+    if kind == "qwen3":
+        cfg = transformers.Qwen3Config(head_dim=16, **common)
+        model = transformers.Qwen3ForCausalLM(cfg)
+    else:
+        cfg = transformers.Qwen2Config(**common)
+        model = transformers.Qwen2ForCausalLM(cfg)
+    model.config._attn_implementation = "sdpa"
+    if lora:
+        model = peft.get_peft_model(model, peft.LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, task_type="CAUSAL_LM",
+                                                           target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
+        with torch.no_grad():
+            for n, p in model.named_parameters():
+                if "lora_B" in n:
+                    p.normal_(0.0, 0.02)
+    return model.float().eval()
+
+
+def grads(model):
+    return {n: p.grad.clone() for n, p in model.named_parameters() if p.requires_grad and p.grad is not None}
+
+
+@pytest.mark.parametrize("kind,lora", [("qwen2", True), ("qwen3", True), ("qwen2", False)])
+def test_fp32_gradients_match_stock_autograd(kind, lora):
+    model = tiny(kind, lora)
+    S = 96
+    ids = torch.randint(3, 500, (1, S), generator=torch.Generator().manual_seed(1))
+    labels = ids.clone()
+    labels[:, :12] = -100
+
+    model.zero_grad(set_to_none=True)
+    ref_loss = model(input_ids=ids, labels=labels).loss
+    ref_loss.backward()
+    ref = grads(model)
+
+    model.zero_grad(set_to_none=True)
+    # Tiles, head chunks and checkpoint blocks that do not divide evenly, so every edge case runs.
+    m = osmose.wrap_model(model, tile_size=40, head_tile_size=24, q_heads_per_chunk=3, checkpoint_stride=3).step(ids, labels)
+    got = grads(model)
+
+    assert abs(m.loss - ref_loss.item()) < 1e-5
+    assert ref.keys() == got.keys() and len(ref) > 0
+    for n in ref:
+        torch.testing.assert_close(got[n], ref[n], atol=2e-6, rtol=1e-4, msg=n)
+    assert m.overlap_efficiency == 1.0 and m.peak_vram_gib == 0.0
+
+
+def test_sliding_window_attention_matches_masked_softmax():
+    torch.manual_seed(2)
+    q, k, v = torch.randn(1, 33, 4, 8), torch.randn(1, 33, 2, 8), torch.randn(1, 33, 2, 8)
+    out = run_attention_bshd(q, k, v, scale=0.3, sliding_window=5, backend="sdpa_eager")
+    kk, vv = k.repeat_interleave(2, dim=2), v.repeat_interleave(2, dim=2)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q, kk) * 0.3
+    i = torch.arange(33)
+    keep = (i[:, None] - i[None, :] >= 0) & (i[:, None] - i[None, :] < 5)
+    ref = torch.einsum("bhqk,bkhd->bqhd", F.softmax(scores.masked_fill(~keep, float("-inf")), -1), vv)
+    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_streamer_round_trips_checkpoints_and_scratch():
+    st = OsmoseStreamer(num_layers=7, checkpoint_stride=3, shape=(1, 5, 4), dtype=torch.float32, device=torch.device("cpu"))
+    assert (st.num_blocks, st.num_scratch) == (3, 1)
+    xs = [torch.full((1, 5, 4), float(i)) for i in range(4)]
+    for i in range(3):
+        st.offload_async("ckpt", i, xs[i])
+    st.offload_async("scratch", 0, xs[3])
+    st.prefetch_async("ckpt", 2)
+    assert torch.equal(st.consume_prefetched("ckpt", 2), xs[2])
+    assert torch.equal(st.consume_prefetched("scratch", 0), xs[3])
+    assert st.telemetry.pinned_host_bytes == 4 * 5 * 4 * 4
+    st.release()
+
+
+def test_unsupported_model_fails_early():
+    with pytest.raises(AttributeError):
+        osmose.wrap_model(torch.nn.Linear(2, 2))
+
+
+def load(name):
+    return json.loads((ROOT / "benchmarks" / name).read_text())
+
+
+def test_receipts_back_the_readme_headlines():
+    rtx = load("rtx3060ti_262k.json")["engine_ladder"][0]
+    step = rtx["steps"][0]
+    assert rtx["seq_len"] == 262144 and round(step["peak_vram_gib"], 2) == 7.27 and round(step["overlap_efficiency"] * 100) == 98
+    big = {r["seq_len"]: r for r in load("h200_30b_long_context.json")["engine_ladder"]}
+    s = big[524288]["steps"][0]
+    assert round(s["overlap_efficiency"] * 100, 2) == 98.94 and s["peak_vram_allocated_gib"] == 119.22
+    assert load("h200_30b_long_context.json")["context_parallel"] == 1
+
+
+def test_repository_text_is_clean():
+    assert not (ROOT / "README.md").exists()
+    readme = (ROOT / "README.org").read_text()
+    assert readme.startswith("#+BEGIN_CENTER\n/Teaching a tiny desk to hold a whole library without slowing down./\n#+END_CENTER\n#+TITLE: osmose\n")
+    for p in ROOT.rglob("*"):
+        if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts and p.suffix != ".pyc":
+            text = p.read_text(errors="replace")
+            assert "\u2014" not in text, p
+            assert "/" + "Users/" not in text and "/" + "home/" not in text, p
+            assert not re.search(r"hf_[A-Za-z0-9]{30,}", text), p
