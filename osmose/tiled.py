@@ -390,6 +390,7 @@ def run_tiled_streamed_fwd_bwd(
     head_tile_size: int = 2048,
     q_heads_per_chunk: int = 8,
     checkpoint_stride: int = 4,
+    revolve_slots: int | None = None,
     attn_backend: str | None = None,
     nvme_dir: str | Path | None = None,
     offload_io_weights: bool = False,
@@ -397,7 +398,7 @@ def run_tiled_streamed_fwd_bwd(
     preflight: bool = True,
     spill_working_to_nvme: bool | str = "auto",
     ram_headroom_gib: float = 1.0,
-    disk_headroom_gib: float = 2.0,
+    min_free_disk_gib: float = 4.0,
     max_layers: int | None = None,
 ) -> StepMetrics:
     """One exact forward and backward over (input_ids, labels), accumulating into each trainable parameter's .grad."""
@@ -412,15 +413,18 @@ def run_tiled_streamed_fwd_bwd(
             tile_size=tile_size,
             head_tile_size=min(head_tile_size, 1024) if head_tile_size == 2048 else head_tile_size,
             checkpoint_stride=checkpoint_stride,
+            revolve_slots=revolve_slots,
             attn_backend=attn_backend,
             nvme_dir=nvme_dir,
             offload_io_weights=offload_io_weights,
             preflight=preflight,
             spill_working_to_nvme=spill_working_to_nvme,
             ram_headroom_gib=ram_headroom_gib,
-            disk_headroom_gib=disk_headroom_gib,
+            min_free_disk_gib=min_free_disk_gib,
             max_layers=max_layers,
         )
+    if revolve_slots is not None:
+        raise ValueError("revolve_slots needs the v2 engine: pass tile_tokens")
     adapter = adapt_hf_model(model)
     backend = attn_backend or detect_flash_backend()
     B, S = input_ids.shape
@@ -576,6 +580,7 @@ class TiledTransformerEngine:
         head_tile_size: int = 2048,
         q_heads_per_chunk: int = 8,
         checkpoint_stride: int = 4,
+        revolve_slots: int | None = None,
         attn_backend: str | None = None,
         nvme_dir: str | Path | None = None,
         offload_io_weights: bool = False,
@@ -583,7 +588,7 @@ class TiledTransformerEngine:
         preflight: bool = True,
         spill_working_to_nvme: bool | str = "auto",
         ram_headroom_gib: float = 1.0,
-        disk_headroom_gib: float = 2.0,
+        min_free_disk_gib: float = 4.0,
         max_layers: int | None = None,
     ) -> None:
         self.model = model
@@ -592,6 +597,7 @@ class TiledTransformerEngine:
             head_tile_size=head_tile_size,
             q_heads_per_chunk=q_heads_per_chunk,
             checkpoint_stride=checkpoint_stride,
+            revolve_slots=revolve_slots,
             attn_backend=attn_backend,
             nvme_dir=nvme_dir,
             offload_io_weights=offload_io_weights,
@@ -599,7 +605,7 @@ class TiledTransformerEngine:
             preflight=preflight,
             spill_working_to_nvme=spill_working_to_nvme,
             ram_headroom_gib=ram_headroom_gib,
-            disk_headroom_gib=disk_headroom_gib,
+            min_free_disk_gib=min_free_disk_gib,
             max_layers=max_layers,
         )
 

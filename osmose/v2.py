@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import math
 import os
 import shutil
 import time
+import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -54,6 +58,9 @@ class BudgetReport:
     spill_working_to_nvme: bool
     ok: bool
     reason: str
+    revolve_slots: int | None = None
+    revolve_forward_evals: int | None = None
+    revolve_max_forwards_per_layer: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -100,6 +107,98 @@ def _infer_model_dtype(model: nn.Module, adapter: ModelAdapter) -> torch.dtype:
     return torch.bfloat16
 
 
+_CUR, _OUT = -1, -2  # symbolic work slots, resolved to real slot ids once the checkpoint count is known
+
+
+@dataclass(frozen=True)
+class _RevolvePlan:
+    """Layer-granular binomial checkpointing schedule: ("fwd", layer, in, out) | ("head",) | ("bwd", layer, in)."""
+
+    actions: tuple[tuple, ...]
+    checkpoint_slots: int
+    max_forwards_per_layer: int
+
+    @property
+    def cur_slot(self) -> int:
+        return self.checkpoint_slots
+
+    @property
+    def dh_slot(self) -> int:
+        return self.checkpoint_slots + 1
+
+    @property
+    def total_slots(self) -> int:
+        return self.checkpoint_slots + 2
+
+    @property
+    def forward_evals(self) -> int:
+        return sum(1 for a in self.actions if a[0] == "fwd")
+
+
+@functools.lru_cache(maxsize=None)
+def _revolve_cost(length: int, free: int) -> tuple[int, int]:
+    """Griewank-Walther recursion: (min layer forwards, best split) to reverse `length` layers with `free` spare slots.
+
+    The chain start is already held; advancing `m` layers then reversing the tail with one slot fewer (none when the
+    tail is a single layer, which is consumed straight from the working slot) and the head with all slots.
+    """
+    if length == 1:
+        return 0, 0
+    best = (math.inf, 0)
+    for m in range(1, length):
+        tail = length - m
+        if tail >= 2 and free < 1:
+            continue
+        cost = m + _revolve_cost(tail, free - 1 if tail >= 2 else free)[0] + _revolve_cost(m, free)[0]
+        if cost < best[0]:
+            best = (cost, m)
+    return best  # type: ignore[return-value]
+
+
+@functools.lru_cache(maxsize=None)
+def _revolve_plan(num_layers: int, slots: int) -> _RevolvePlan:
+    """Optimal binomial (Griewank-Walther, ACM TOMS 799) schedule over layer boundaries with at most `slots` saved states.
+
+    Slot 0 holds the embedding output and counts as one saved state; C(slots + r, r) layers fit with every layer
+    forwarded at most r times (28 layers, 6 slots: r = 2). The final layer is forwarded once out of place so its input
+    stays resident for its backward after the LM head has overwritten the output with dh.
+    """
+    if num_layers < 1 or slots < 1:
+        raise ValueError(f"num_layers ({num_layers}) and revolve_slots ({slots}) must be at least 1")
+    actions: list[tuple] = []
+    free = list(range(slots - 1, 0, -1))
+    peak = 1
+
+    def build(lo: int, hi: int, start: int) -> None:
+        nonlocal peak
+        if hi - lo == 1:
+            if lo == num_layers - 1:
+                actions.append(("fwd", lo, start, _OUT))
+                actions.append(("head",))
+            actions.append(("bwd", lo, start))
+            return
+        m = _revolve_cost(hi - lo, len(free))[1]
+        target = _CUR if hi - lo - m == 1 else free.pop()
+        peak = max(peak, slots - len(free))
+        src = start
+        for k in range(m):
+            actions.append(("fwd", lo + k, src, target))
+            src = target
+        build(lo + m, hi, target)
+        if target != _CUR:
+            free.append(target)
+        build(lo, lo + m, start)
+
+    build(0, num_layers, 0)
+    real = {_CUR: peak, _OUT: peak + 1}
+    resolved = tuple((a[0], *(real.get(x, x) for x in a[1:])) for a in actions)
+    counts = [0] * num_layers
+    for a in resolved:
+        if a[0] == "fwd":
+            counts[a[1]] += 1
+    return _RevolvePlan(resolved, peak, max(counts))
+
+
 def preflight_budget(
     model: nn.Module,
     seq_len: int,
@@ -110,13 +209,18 @@ def preflight_budget(
     dtype: torch.dtype | None = None,
     head_tile_size: int = 1024,
     checkpoint_stride: int = 1,
+    revolve_slots: int | None = None,
     spill_working_to_nvme: bool | str = "auto",
     ram_headroom_gib: float = 1.0,
-    disk_headroom_gib: float = 2.0,
+    min_free_disk_gib: float = 4.0,
     max_layers: int | None = None,
     check_available: bool = True,
 ) -> BudgetReport:
-    """Compute exact host RAM, NVMe disk, and flat GPU activation bytes before allocating."""
+    """Compute exact host RAM, NVMe disk, and flat GPU activation bytes before allocating.
+
+    `revolve_slots` replaces `checkpoint_stride`: that many saved boundaries plus a working and a gradient slot.
+    NVMe must keep `min_free_disk_gib` free after the ring file is allocated.
+    """
     if seq_len <= 0 or tile_tokens <= 0:
         raise ValueError(f"seq_len ({seq_len}) and tile_tokens ({tile_tokens}) must be positive")
     adapter = adapt_hf_model(model)
@@ -131,13 +235,19 @@ def preflight_budget(
     W = min(tile_tokens, seq_len)
 
     stride = max(1, checkpoint_stride)
-    num_blocks = math.ceil(num_layers / stride)
-    num_scratch = max(0, stride - 2)
-    # Boundaries: checkpoints + scratch + active slot(s) (stride=1 reuses final output slot in-place for dh)
-    extra_slots = 1 if stride == 1 else 2
-    boundary_slots = num_blocks + num_scratch + extra_slots
+    revolve = _revolve_plan(num_layers, revolve_slots) if revolve_slots is not None else None
+    if revolve is not None:
+        stride = 1
+        boundary_slots = revolve.total_slots
+    else:
+        num_blocks = math.ceil(num_layers / stride)
+        num_scratch = max(0, stride - 2)
+        # Boundaries: checkpoints + scratch + active slot(s) (stride=1 reuses final output slot in-place for dh)
+        extra_slots = 1 if stride == 1 else 2
+        boundary_slots = num_blocks + num_scratch + extra_slots
     boundary_slot_bytes = batch_size * seq_len * H * elem
     boundary_total_bytes = boundary_slots * boundary_slot_bytes
+    ring_slot_stride = -(-boundary_slot_bytes // 4096) * 4096
 
     # Per-layer working buffers: K, V, dK, dV (bf16), Q, O, dO (bf16), LSE (fp32), dQ (fp32)
     kv_bytes = 4 * batch_size * seq_len * Hkv * D * elem
@@ -166,7 +276,7 @@ def preflight_budget(
 
     use_nvme = nvme_dir is not None
     ram_margin = int(ram_headroom_gib * (1 << 30))
-    disk_margin = int(disk_headroom_gib * (1 << 30))
+    disk_margin = int(min_free_disk_gib * (1 << 30))
 
     if spill_working_to_nvme == "auto":
         spill_work = False
@@ -179,7 +289,7 @@ def preflight_budget(
     if use_nvme:
         working_ram = (kv_bytes + lse_bytes + dq_bytes) if spill_work else working_total
         host_ram_req = working_ram + pinned_staging
-        disk_req = boundary_total_bytes + (qodo_bytes if spill_work else 0)
+        disk_req = boundary_slots * ring_slot_stride + (qodo_bytes if spill_work else 0)
     else:
         host_ram_req = boundary_total_bytes + working_total + pinned_staging
         disk_req = 0
@@ -195,7 +305,7 @@ def preflight_budget(
     if check_available and use_nvme and disk_avail is not None and (disk_req + disk_margin > disk_avail):
         ok = False
         reasons.append(
-            f"NVMe disk insufficient at {nvme_dir}: need {disk_req / 2**30:.2f} GiB + {disk_headroom_gib:.2f} GiB margin, "
+            f"NVMe disk insufficient at {nvme_dir}: need {disk_req / 2**30:.2f} GiB + {min_free_disk_gib:.2f} GiB margin, "
             f"available {disk_avail / 2**30:.2f} GiB"
         )
 
@@ -222,6 +332,9 @@ def preflight_budget(
         spill_working_to_nvme=spill_work,
         ok=ok,
         reason="; ".join(reasons) if reasons else "ok",
+        revolve_slots=revolve.checkpoint_slots if revolve is not None else None,
+        revolve_forward_evals=revolve.forward_evals if revolve is not None else None,
+        revolve_max_forwards_per_layer=revolve.max_forwards_per_layer if revolve is not None else None,
     )
 
 
@@ -384,8 +497,22 @@ def _fadvise_dontneed(fd: int, offset: int, length: int) -> None:
             pass
 
 
+def _row_digests(tile: torch.Tensor) -> np.ndarray:
+    """One 64-bit digest per token row of a [B, T, H] tile: CRC-32 in the high half, Adler-32 in the low half."""
+    rows = tile.transpose(0, 1).reshape(tile.shape[1], -1).contiguous().view(torch.uint8).numpy()
+    out = np.empty(rows.shape[0], dtype=np.uint64)
+    for r in range(rows.shape[0]):
+        row = rows[r]
+        out[r] = (zlib.crc32(row) << 32) | zlib.adler32(row)
+    return out
+
+
 class _SeqStore:
-    """Stores full-sequence [B, S, H] boundary slots in pageable host RAM or an NVMe ring file, accessed tile-by-tile."""
+    """Stores full-sequence [B, S, H] boundary slots in pageable host RAM or an NVMe ring file, accessed tile-by-tile.
+
+    Every write records a per-row digest and every read verifies it, so a flipped bit on disk or a slot read after
+    being reused fails loudly instead of feeding a wrong activation into the backward.
+    """
 
     def __init__(
         self,
@@ -411,6 +538,7 @@ class _SeqStore:
         self._fd: int | None = None
         self._path: Path | None = None
         self._ram: list[torch.Tensor] = []
+        self._digests = np.zeros((num_slots, seq_len), dtype=np.uint64)
 
         if self._use_nvme:
             ring_dir = Path(nvme_dir)
@@ -432,25 +560,35 @@ class _SeqStore:
 
     def read_tile(self, slot: int, start: int, end: int) -> torch.Tensor:
         if not self._use_nvme:
-            return self._ram[slot][:, start:end, :]
-        assert self._fd is not None
-        t0 = time.perf_counter()
-        out = torch.empty((self.B, end - start, self.H), dtype=self.dtype)
-        mv = memoryview(out.reshape(-1).view(torch.uint8).numpy())
-        off = slot * self.slot_stride + start * self.row_bytes
-        _pread_all(self._fd, off, mv)
-        _fadvise_dontneed(self._fd, off, len(mv))
-        self.telemetry.nvme_reads += 1
-        self.telemetry.nvme_read_ms += (time.perf_counter() - t0) * 1000.0
+            out = self._ram[slot][:, start:end, :]
+        else:
+            assert self._fd is not None
+            t0 = time.perf_counter()
+            out = torch.empty((self.B, end - start, self.H), dtype=self.dtype)
+            mv = memoryview(out.reshape(-1).view(torch.uint8).numpy())
+            off = slot * self.slot_stride + start * self.row_bytes
+            _pread_all(self._fd, off, mv)
+            _fadvise_dontneed(self._fd, off, len(mv))
+            self.telemetry.nvme_reads += 1
+            self.telemetry.nvme_read_ms += (time.perf_counter() - t0) * 1000.0
+        bad = np.flatnonzero(_row_digests(out) != self._digests[slot, start:end])
+        if bad.size:
+            raise RuntimeError(
+                f"boundary slot {slot} failed its integrity digest at token {start + int(bad[0])} "
+                f"({bad.size} of {end - start} rows): corrupted, never written, or reused too early"
+            )
         return out
 
     def write_tile(self, slot: int, start: int, end: int, tile_cpu: torch.Tensor) -> None:
         if not self._use_nvme:
-            self._ram[slot][:, start:end, :].copy_(tile_cpu)
+            dst = self._ram[slot][:, start:end, :]
+            dst.copy_(tile_cpu)
+            self._digests[slot, start:end] = _row_digests(dst)
             return
         assert self._fd is not None
         t0 = time.perf_counter()
         src = tile_cpu.contiguous()
+        self._digests[slot, start:end] = _row_digests(src)
         mv = memoryview(src.reshape(-1).view(torch.uint8).numpy())
         off = slot * self.slot_stride + start * self.row_bytes
         _pwrite_all(self._fd, off, mv)
@@ -1331,6 +1469,60 @@ def _v2_lm_head_loss_backward(
     return total * inv_valid
 
 
+def _require_resident(resident: dict[int, int], slot: int, layer: int) -> None:
+    if resident.get(slot) != layer:
+        raise RuntimeError(
+            f"revolve: slot {slot} holds the input of layer {resident.get(slot)}, not layer {layer} "
+            "(a replay segment was skipped or a slot was reused too early)"
+        )
+
+
+def _execute_revolve(
+    plan: _RevolvePlan,
+    num_layers: int,
+    fwd: Callable[[int, int, int], None],
+    head: Callable[[int, int], float],
+    bwd: Callable[[int, int, int], None],
+) -> float:
+    """Run a plan, refusing any step whose input state is not resident and any backward that is not once per layer, in reverse."""
+    resident = {0: 0}
+    bwd_visit_counts = [0] * num_layers
+    next_bwd = num_layers - 1
+    loss: float | None = None
+    for act in plan.actions:
+        if act[0] == "fwd":
+            _, layer, src, dst = act
+            _require_resident(resident, src, layer)
+            if loss is not None and dst == plan.dh_slot:
+                raise RuntimeError(f"revolve: forward of layer {layer} would overwrite the gradient slot")
+            fwd(layer, src, dst)
+            resident[dst] = layer + 1
+        elif act[0] == "head":
+            _require_resident(resident, plan.dh_slot, num_layers)
+            loss = head(plan.dh_slot, plan.dh_slot)
+            del resident[plan.dh_slot]
+        else:
+            _, layer, src = act
+            if loss is None:
+                raise RuntimeError("revolve: backward scheduled before the loss")
+            _require_resident(resident, src, layer)
+            bwd_visit_counts[layer] += 1
+            if bwd_visit_counts[layer] != 1 or layer != next_bwd:
+                raise RuntimeError(f"revolve: backward of layer {layer} visited out of order or twice (expected layer {next_bwd})")
+            bwd(layer, src, plan.dh_slot)
+            next_bwd -= 1
+    if loss is None or any(c != 1 for c in bwd_visit_counts):
+        raise RuntimeError(f"revolve: backward visit counts {bwd_visit_counts} are not all 1")
+    return loss
+
+
+@contextlib.contextmanager
+def _seeded_rng(seed: int, device: torch.device):
+    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        torch.manual_seed(seed)
+        yield
+
+
 def run_v2_tiled_fwd_bwd(
     model: nn.Module,
     input_ids: torch.Tensor,
@@ -1340,16 +1532,24 @@ def run_v2_tiled_fwd_bwd(
     tile_size: int = 4096,
     head_tile_size: int = 1024,
     checkpoint_stride: int = 1,
+    revolve_slots: int | None = None,
+    rng_seed: int | None = None,
     attn_backend: str | None = None,
     nvme_dir: str | Path | None = None,
     offload_io_weights: bool = False,
     preflight: bool = True,
     spill_working_to_nvme: bool | str = "auto",
     ram_headroom_gib: float = 1.0,
-    disk_headroom_gib: float = 2.0,
+    min_free_disk_gib: float = 4.0,
     max_layers: int | None = None,
 ):
-    """Run one O(1)-VRAM sequence-tiled forward + backward pass (Osmose v2)."""
+    """Run one O(1)-VRAM sequence-tiled forward + backward pass (Osmose v2).
+
+    `revolve_slots=c` keeps at most c layer boundaries (O(log L) of them) and replays the rest under no_grad, at most
+    r forwards per layer where C(c + r, r) >= num_layers, with results identical to storing every boundary. It replaces
+    `checkpoint_stride`. When any dropout is active, layer i runs under seed `rng_seed + i` (a fresh `rng_seed` is drawn
+    from the global generator if omitted) so forward, replay and backward see the same masks.
+    """
     from .tiled import StepMetrics, _is_frozen, _mod_device
 
     adapter = adapt_hf_model(model)
@@ -1362,6 +1562,11 @@ def run_v2_tiled_fwd_bwd(
     stride = max(1, checkpoint_stride)
     layers = adapter.layers if max_layers is None else adapter.layers[: max(1, min(max_layers, len(adapter.layers)))]
     num_layers = len(layers)
+    plan = _revolve_plan(num_layers, revolve_slots) if revolve_slots is not None else None
+    if plan is not None:
+        stride = 1
+    dropout_active = any(isinstance(m, (nn.Dropout, nn.AlphaDropout)) and m.training and m.p > 0 for m in model.modules())
+    base_seed = rng_seed if rng_seed is not None else (int(torch.randint(2**31 - 1, ()).item()) if dropout_active else 0)
 
     emb_dev = _mod_device(adapter.embed_tokens) or device
     with torch.no_grad():
@@ -1372,8 +1577,8 @@ def run_v2_tiled_fwd_bwd(
     budget = preflight_budget(
         model, S, W, nvme_dir,
         batch_size=B, dtype=dtype, head_tile_size=head_tile,
-        checkpoint_stride=stride, spill_working_to_nvme=spill_working_to_nvme,
-        ram_headroom_gib=ram_headroom_gib, disk_headroom_gib=disk_headroom_gib,
+        checkpoint_stride=stride, revolve_slots=revolve_slots, spill_working_to_nvme=spill_working_to_nvme,
+        ram_headroom_gib=ram_headroom_gib, min_free_disk_gib=min_free_disk_gib,
         max_layers=num_layers, check_available=preflight,
     )
     if preflight and not budget.ok:
@@ -1409,9 +1614,12 @@ def run_v2_tiled_fwd_bwd(
     # slot_cur = num_blocks + num_scratch, slot_next = slot_cur + 1 (reused as dh_slot in backward).
     slot_cur = num_blocks + num_scratch
     slot_dh = slot_cur if stride == 1 else (slot_cur + 1)
-    total_slots = slot_dh + 1
+    total_slots = slot_dh + 1 if plan is None else plan.total_slots
 
-    telemetry = StreamTelemetry(num_checkpoint_slots=num_blocks, num_scratch_slots=num_scratch)
+    telemetry = StreamTelemetry(
+        num_checkpoint_slots=num_blocks if plan is None else plan.checkpoint_slots,
+        num_scratch_slots=num_scratch if plan is None else 0,
+    )
     copy_stream = torch.cuda.Stream(device=device) if is_cuda else None
     d2h_stream = torch.cuda.Stream(device=device) if is_cuda else None
     work_nvme = nvme_dir if budget.spill_working_to_nvme else None
@@ -1430,71 +1638,86 @@ def run_v2_tiled_fwd_bwd(
                 del e_tile
 
         verbose = os.environ.get("OSMOSE_V2_VERBOSE") == "1"
-        # Layer-major forward
-        for idx, la in enumerate(layers):
+        marks: dict[str, float] = {}
+
+        def layer_rng(idx: int):
+            return _seeded_rng(base_seed + idx, device) if dropout_active else contextlib.nullcontext()
+
+        def layer_fwd(idx: int, in_slot: int, out_slot: int) -> None:
             t_l0 = time.perf_counter()
-            if idx % stride == 0:
-                in_slot = idx // stride
-            else:
-                in_slot = cur_slot
-            nxt_idx = idx + 1
-            if nxt_idx < num_layers and (nxt_idx % stride == 0):
-                out_slot = nxt_idx // stride
-            else:
-                out_slot = slot_cur if in_slot != slot_cur else slot_dh
-            _v2_layer_forward(
-                la, adapter.rotary_emb, h_store, in_slot, out_slot,
-                bounds, B, W, mlp_tile, dtype, device, copy_stream, telemetry,
-            )
-            cur_slot = out_slot
+            with layer_rng(idx), torch.no_grad():
+                _v2_layer_forward(
+                    layers[idx], adapter.rotary_emb, h_store, in_slot, out_slot,
+                    bounds, B, W, mlp_tile, dtype, device, copy_stream, telemetry,
+                )
             if verbose:
                 vram = torch.cuda.max_memory_allocated(device) / 2**30 if is_cuda else 0.0
                 print(f"  [v2 fwd] layer {idx + 1}/{num_layers} ({time.perf_counter() - t_l0:.1f}s) peak_vram={vram:.3f}GiB", flush=True)
 
-        if is_cuda:
-            torch.cuda.synchronize(device)
-        t_fwd = time.perf_counter()
-
-        # LM head chunked cross-entropy (1,024-token chunks); stride=1 overwrites final output slot in-place.
-        dh_slot = cur_slot if stride == 1 else (slot_dh if cur_slot != slot_dh else slot_cur)
-        lm_was_cpu = lm_head_offloaded or (_mod_device(adapter.lm_head) is not None and _mod_device(adapter.lm_head) != device)
-        if lm_was_cpu:
-            adapter.lm_head.to(device)
-        try:
-            loss = _v2_lm_head_loss_backward(adapter, h_store, cur_slot, dh_slot, labels, S, head_tile, dtype, device)
-        finally:
-            if lm_was_cpu:
-                adapter.lm_head.to("cpu")
-                if is_cuda:
-                    torch.cuda.empty_cache()
-
-        # Block-wise backward using checkpoint_stride
-        scratch_base = num_blocks
-        for b in range(num_blocks - 1, -1, -1):
-            l_start = b * stride
-            block_len = min(l_start + stride, num_layers) - l_start
-            # Map each layer offset in this block to the slot holding its input h
-            layer_in_slots = [b]
-            if block_len > 1:
-                cur_rec = b
-                for off in range(block_len - 1):
-                    dst_slot = (scratch_base + off) if off < block_len - 2 else (slot_cur if dh_slot != slot_cur else slot_dh)
-                    _v2_layer_forward(
-                        layers[l_start + off], adapter.rotary_emb, h_store, cur_rec, dst_slot,
-                        bounds, B, W, mlp_tile, dtype, device, copy_stream, telemetry,
-                    )
-                    layer_in_slots.append(dst_slot)
-                    cur_rec = dst_slot
-
-            for off in range(block_len - 1, -1, -1):
-                t_b0 = time.perf_counter()
+        def layer_bwd(idx: int, in_slot: int, dh: int) -> None:
+            t_b0 = time.perf_counter()
+            with layer_rng(idx):
                 _v2_layer_backward(
-                    layers[l_start + off], adapter.rotary_emb, h_store, layer_in_slots[off], dh_slot,
+                    layers[idx], adapter.rotary_emb, h_store, in_slot, dh,
                     bounds, B, W, mlp_tile, dtype, device, copy_stream, d2h_stream, telemetry, work_nvme,
                 )
-                if verbose:
-                    vram = torch.cuda.max_memory_allocated(device) / 2**30 if is_cuda else 0.0
-                    print(f"  [v2 bwd] layer {l_start + off + 1}/{num_layers} ({time.perf_counter() - t_b0:.1f}s) peak_vram={vram:.3f}GiB", flush=True)
+            if verbose:
+                vram = torch.cuda.max_memory_allocated(device) / 2**30 if is_cuda else 0.0
+                print(f"  [v2 bwd] layer {idx + 1}/{num_layers} ({time.perf_counter() - t_b0:.1f}s) peak_vram={vram:.3f}GiB", flush=True)
+
+        def head(h_slot: int, dh: int) -> float:
+            # LM head chunked cross-entropy (1,024-token chunks) overwrites the final output slot with dh in place.
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            marks["fwd_end"] = time.perf_counter()
+            lm_was_cpu = lm_head_offloaded or (_mod_device(adapter.lm_head) is not None and _mod_device(adapter.lm_head) != device)
+            if lm_was_cpu:
+                adapter.lm_head.to(device)
+            try:
+                return _v2_lm_head_loss_backward(adapter, h_store, h_slot, dh, labels, S, head_tile, dtype, device)
+            finally:
+                if lm_was_cpu:
+                    adapter.lm_head.to("cpu")
+                    if is_cuda:
+                        torch.cuda.empty_cache()
+
+        if plan is not None:
+            dh_slot = plan.dh_slot
+            loss = _execute_revolve(plan, num_layers, layer_fwd, head, layer_bwd)
+        else:
+            # Layer-major forward
+            for idx in range(num_layers):
+                if idx % stride == 0:
+                    in_slot = idx // stride
+                else:
+                    in_slot = cur_slot
+                nxt_idx = idx + 1
+                if nxt_idx < num_layers and (nxt_idx % stride == 0):
+                    out_slot = nxt_idx // stride
+                else:
+                    out_slot = slot_cur if in_slot != slot_cur else slot_dh
+                layer_fwd(idx, in_slot, out_slot)
+                cur_slot = out_slot
+
+            dh_slot = cur_slot if stride == 1 else (slot_dh if cur_slot != slot_dh else slot_cur)
+            loss = head(cur_slot, dh_slot)
+
+            # Block-wise backward using checkpoint_stride
+            scratch_base = num_blocks
+            for b in range(num_blocks - 1, -1, -1):
+                l_start = b * stride
+                block_len = min(l_start + stride, num_layers) - l_start
+                # Map each layer offset in this block to the slot holding its input h
+                layer_in_slots = [b]
+                if block_len > 1:
+                    cur_rec = b
+                    for off in range(block_len - 1):
+                        dst_slot = (scratch_base + off) if off < block_len - 2 else (slot_cur if dh_slot != slot_cur else slot_dh)
+                        layer_fwd(l_start + off, cur_rec, dst_slot)
+                        layer_in_slots.append(dst_slot)
+                        cur_rec = dst_slot
+                for off in range(block_len - 1, -1, -1):
+                    layer_bwd(l_start + off, layer_in_slots[off], dh_slot)
 
         if any(p.requires_grad for p in adapter.embed_tokens.parameters()):
             emb_grad_acc = _GradAccum([adapter.embed_tokens])
@@ -1513,6 +1736,7 @@ def run_v2_tiled_fwd_bwd(
         if is_cuda:
             torch.cuda.synchronize(device)
         t_end = time.perf_counter()
+        t_fwd = marks["fwd_end"]
         return StepMetrics(
             loss=loss,
             step_seconds=t_end - t0,

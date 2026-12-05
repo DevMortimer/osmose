@@ -1,0 +1,91 @@
+{
+  "schema": "osmose_revolve_full_step_v1",
+  "timestamp_utc": "2026-12-05T17:32:03Z",
+  "dry_run": true,
+  "cells": [
+    {
+      "model_id": "Qwen/Qwen2.5-1.5B",
+      "mode": "bf16_lora_r16",
+      "seq_len": 1048576,
+      "budget": {
+        "revolve_slots": 6,
+        "forward_evals": 49,
+        "max_forwards_per_layer": 2,
+        "boundary_slot_gib": 3.0,
+        "revolve_ring_slots": 8,
+        "revolve_ring_gib": 24.0,
+        "store_everything_ring_slots": 29,
+        "store_everything_ring_gib": 87.0
+      },
+      "run": {
+        "status": "NOT_RUN"
+      }
+    },
+    {
+      "model_id": "Qwen/Qwen2.5-7B",
+      "mode": "4bit_nf4_qlora_r16",
+      "seq_len": 262144,
+      "budget": {
+        "revolve_slots": 6,
+        "forward_evals": 49,
+        "max_forwards_per_layer": 2,
+        "boundary_slot_gib": 1.75,
+        "revolve_ring_slots": 8,
+        "revolve_ring_gib": 14.0,
+        "store_everything_ring_slots": 29,
+        "store_everything_ring_gib": 50.75
+      },
+      "run": {
+        "status": "NOT_RUN"
+      }
+    },
+    {
+      "model_id": "Qwen/Qwen2.5-7B",
+      "mode": "4bit_nf4_qlora_r16",
+      "seq_len": 524288,
+      "budget": {
+        "revolve_slots": 6,
+        "forward_evals": 49,
+        "max_forwards_per_layer": 2,
+        "boundary_slot_gib": 3.5,
+        "revolve_ring_slots": 8,
+        "revolve_ring_gib": 28.0,
+        "store_everything_ring_slots": 29,
+        "store_everything_ring_gib": 101.5
+      },
+      "run": {
+        "status": "NOT_RUN"
+      }
+    }
+  ],
+  "cpu_proof": {
+    "model": "28-layer Qwen2 LoRA, 100 tokens, 32-token tiles, one AdamW step",
+    "max_abs_diff_vs_store_everything": {
+      "fp32": {
+        "4": 0.0,
+        "6": 0.0,
+        "8": 0.0,
+        "repeat_of_6": 0.0
+      },
+      "bf16": {
+        "4": 0.0,
+        "6": 0.0,
+        "8": 0.0,
+        "repeat_of_6": 0.0
+      }
+    },
+    "schedule_28_layers_6_slots": {
+      "checkpoint_slots": 6,
+      "total_slots": 8,
+      "forward_evals": 49,
+      "max_forwards_per_layer": 2
+    },
+    "planted_faults_raised": [
+      "skipped_replay_segment",
+      "double_backward_visit",
+      "missing_backward_visit",
+      "flipped_nvme_byte",
+      "free_disk_below_minimum"
+    ]
+  }
+}

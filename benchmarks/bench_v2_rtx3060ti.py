@@ -97,6 +97,7 @@ def run_cell(
     min_disk_free_gib: float,
     max_nvme_gib: float,
     do_opt_step: bool = False,
+    revolve_slots: int | None = None,
 ) -> dict:
     total_layers = len(osmose.adapt_hf_model(model).layers)
     layers_run = total_layers if max_layers is None else min(total_layers, max_layers)
@@ -113,8 +114,9 @@ def run_cell(
         model, seq_len, tile_tokens, nvme_dir,
         head_tile_size=head_tile_size,
         checkpoint_stride=checkpoint_stride,
+        revolve_slots=revolve_slots,
         ram_headroom_gib=0.75,
-        disk_headroom_gib=min_disk_free_gib,
+        min_free_disk_gib=min_disk_free_gib,
         max_layers=layers_run,
         check_available=True,
     )
@@ -145,11 +147,12 @@ def run_cell(
         tile_size=tile_size,
         head_tile_size=head_tile_size,
         checkpoint_stride=checkpoint_stride,
+        revolve_slots=revolve_slots,
         nvme_dir=nvme_dir,
         offload_io_weights=offload_io_weights,
         preflight=True,
         ram_headroom_gib=0.75,
-        disk_headroom_gib=min_disk_free_gib,
+        min_free_disk_gib=min_disk_free_gib,
         max_layers=max_layers,
     )
     m = engine.step(ids)
@@ -179,6 +182,8 @@ def run_cell(
         "tile_size": tile_size,
         "head_tile_size": head_tile_size,
         "checkpoint_stride": checkpoint_stride,
+        "revolve_slots": revolve_slots,
+        "revolve_max_forwards_per_layer": budget.revolve_max_forwards_per_layer,
         "offload_io_weights": offload_io_weights,
         "scope": scope,
         "layers_run": layers_run,
