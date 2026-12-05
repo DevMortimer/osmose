@@ -4,15 +4,55 @@
 #+TITLE: osmose
 #+OPTIONS: toc:nil num:nil
 
-Train a language model on one very long sequence with one GPU. osmose keeps each layer's activations in ordinary host RAM and slides them back onto the GPU just before the backward pass needs them, while the GPU is busy with attention.
+Train a language model on a whole book, a small codebase or an entire coding-agent session, on one GPU.
 
-* The idea in plain words
+On an 8 GB gaming card, stock PyTorch runs out of memory at 2,048 to 4,096 tokens: a few pages. With osmose the same card trains on 131,072 tokens (a 7B model, 4-bit QLoRA) or 262,144 tokens (a 1.5B model, LoRA), and one H200 trains a 30B model on 524,288. The math is the same as stock training, and about 98% of the time spent moving data to and from RAM is hidden behind work the GPU was already doing.
 
-A GPU is a tiny desk. Training on a long document means spreading every page of the document across that desk for every layer of the model, and a regular 8 GB card runs out of room after a few pages: stock PyTorch stops at about 2,000 tokens. Frontier labs solve long-horizon training by renting a bigger room: clusters of GPUs costing around 250,000 USD that split one sequence across many cards (Ring Attention, context parallelism). A solo developer or a small team with one GPU is locked out at 2K to 4K tokens.
+* What you get
 
-osmose is a silent assistant sitting beside your tiny desk. The pages you are not reading right now go on a cheap shelf, the motherboard RAM. While the GPU is busy reading attention for one layer, the assistant slides the next layer's page over. Reading attention takes longer and longer as the document grows, much faster than the page grows, so past a short length the assistant is always done before you look up. On an 8 GB RTX 3060 Ti the GPU spent about 98% of the copy time computing instead of waiting.
+| GPU and model | Stock PyTorch limit | With osmose | Peak GPU memory |
+|---------------+---------------------+-------------+-----------------|
+| 8 GB RTX 3060 Ti, Qwen2.5-7B, 4-bit QLoRA | crashes at 2,048 tokens | 131,072 tokens | 7.08 GiB |
+| 8 GB RTX 3060 Ti, Qwen2.5-1.5B, bf16 LoRA | crashes at 4,096 tokens | 262,144 tokens | 7.27 GiB |
+| One H200, 30B model, LoRA | crashes at 65,536 tokens | 524,288 tokens | 119.22 GiB |
 
-* What it measured
+One GPU, one process, no cluster. 262,144 tokens is about a million characters, enough to hold 96.99% of real coding-agent sessions whole. Every number here has a receipt further down.
+
+* Quickstart
+
+#+BEGIN_SRC sh
+pip install -e ".[hf]"
+#+END_SRC
+
+#+BEGIN_SRC python
+import osmose
+
+engine = osmose.wrap_model(model)           # your Hugging Face model, with LoRA or QLoRA
+metrics = engine.step(input_ids, labels)    # one long sequence; gradients land in .grad
+optimizer.step()
+optimizer.zero_grad()
+print(metrics.loss, metrics.peak_vram_gib)
+#+END_SRC
+
+=engine.step= replaces your forward and backward pass. Your model, optimizer and data stay as they are. A complete script is under Python below.
+
+* How it works, in plain words
+
+A GPU is a tiny desk. Training on a long document means spreading every page across that desk, once for every layer of the model. An 8 GB card runs out of room after a few pages.
+
+Frontier labs fix this by renting a bigger room: clusters of GPUs costing around 250,000 USD that split one sequence across many cards (Ring Attention, context parallelism). A solo developer or a small team with one GPU is locked out at 2K to 4K tokens.
+
+osmose is a silent assistant sitting beside your tiny desk. The pages you are not reading right now go on a cheap shelf: the ordinary RAM in your computer, and your SSD when RAM runs short. While the GPU is busy with attention for one layer, the assistant slides the next layer's page over. Attention takes longer and longer as the document grows, much faster than the page grows, so past a short length the assistant is always done before you look up. On an 8 GB RTX 3060 Ti the GPU spent about 98% of the copy time computing instead of waiting.
+
+** The honest boundary
+
+osmose does *not* shrink a model. It will not fit a 500B model's weights onto an 8 GB card.
+
+Training memory has two parts: the weights (the model itself) and the scratchpad (activations, the working memory that grows with every token). Once your model's weights fit on the card, for example with LoRA or 4-bit QLoRA, osmose removes the scratchpad wall, by quietly streaming activations to RAM and SSD while the GPU is busy calculating attention.
+
+Two more things to know. Long sequences still take time: one 262,144-token step takes 1,614 s on the 8 GB card. And at short lengths, where stock PyTorch already fits, stock is faster.
+
+* Full results
 
 | GPU | Model | Tokens | Peak GPU memory | Host RAM pinned | Copy time hidden | Step |
 |-----+-------+--------+-----------------+-----------------+------------------+------|
@@ -26,7 +66,7 @@ One process, batch 1, no context parallelism. On the same cards stock PyTorch wi
 
 ** Head to head on one 8 GB card
 
-Qwen2.5-1.5B, LoRA r16 on all linear layers, bf16, one RTX 3060 Ti (8 GB, PCIe Gen4), one process per cell, host RAM capped at 12 GiB of a 15 GiB machine. PCIe stall is GPU-clock time the GPU waited for a copy, as a share of the step.
+Qwen2.5-1.5B, LoRA r16 on all linear layers, bf16, one RTX 3060 Ti (8 GB, PCIe Gen4), one process per cell, host RAM limited to 12 GiB of a 15 GiB machine. PCIe stall is GPU-clock time the GPU waited for a copy, as a share of the step.
 
 | Tokens | Stock + checkpointing | save_on_cpu(pin_memory=True) | osmose step | osmose tok/s | osmose peak GPU | osmose PCIe stall | copies hidden |
 |--------+-----------------------+------------------------------+-------------+--------------+-----------------+-------------------+---------------|
@@ -56,7 +96,7 @@ Session logs of two production command-line coding agents (9.21 GB, 5,417 non-em
 
 The stock 8 GB ceiling is too short for 82.98% of sessions. On the same card osmose covers 153.9 times as many assistant turns. Receipt: [[file:benchmarks/agent_horizon_telemetry.json][agent_horizon_telemetry.json]].
 
-* The quadratic crossover
+* Why the copy hides: the quadratic crossover
 
 Per layer, the backward pass needs that layer's input activation back from host RAM: S x hidden x 2 bytes for S tokens in bf16. The copy is linear in S. osmose starts it at the moment this layer's attention backward begins, and attention costs time quadratic in S. Write W for host-to-GPU bandwidth, F for attention throughput and d for the attention width (heads x head size). The copy hides completely once
 
@@ -65,15 +105,15 @@ S x hidden x 2 / W  <=  5 x S^2 x d / F        (causal attention backward is abo
 L* = 2 x hidden x F / (5 x d x W)             (about 0.4 F / W tokens when hidden = d)
 #+END_EXAMPLE
 
-Past L* the transfer disappears behind compute, and it stays hidden at every longer length because the compute side grows with S^2 and the copy with S. A slower link raises L*: PCIe Gen3 x16 moves about half of Gen4 x16, so L* doubles. A faster GPU raises it too: by its host-wait figures the H200 crossed between 65,536 tokens (76.8% hidden) and 262,144 tokens (98.94%), where the 8 GB card was already at its plateau at 512 tokens. The last 1% to 2% that never hides is the first copy of the backward pass and the last of the forward, which have nothing to overlap with.
+Past L* the transfer vanishes behind compute, and it stays hidden at every longer length because the compute side grows with S^2 and the copy with S. A slower link raises L*: PCIe Gen3 x16 moves about half of Gen4 x16, so L* doubles. A faster GPU raises it too: by its host-wait figures the H200 crossed between 65,536 tokens (76.8% hidden) and 262,144 tokens (98.94%), where the 8 GB card was already at its plateau at 512 tokens. The last 1% to 2% that never hides is the first copy of the backward pass and the last of the forward, which have nothing to overlap with.
 
-* How it works
+* Under the hood
 
 1. *Sequence tiling.* Norms, projections, the MLP and the LM head run on tiles of =tile_size= rows. The LM head never holds more than =head_tile_size= rows of logits.
 2. *Head chunking.* Attention runs one KV head and =q_heads_per_chunk= query heads at a time over the whole sequence, through FlashAttention 2 or 4 when installed and PyTorch SDPA otherwise. Sliding-window layers use the same window as the model.
 3. *Host streaming and NVMe cold ring.* One layer-boundary activation per =checkpoint_stride= layers is copied to pinned host RAM on a separate CUDA stream during the forward. The backward recomputes each block from its checkpoint, reuses the finished gradient buffer as the H2D destination, and pulls the next layer's input back one layer ahead. Passing =nvme_dir= bounds pinned host RAM to two DMA staging buffers (one D2H, one H2D) and spills cold checkpoints asynchronously to a preallocated NVMe ring file that is unlinked on exit.
 4. *Native 4-bit QLoRA.* Base weights stored as =bitsandbytes= =Linear4bit= (NF4 double quantization) run through =Linear4bit= + LoRA for every projection and MLP; for the column-sliced pre-norm =o_proj=, osmose transiently dequantizes only the active layer's =o_proj= weight (about 25 MiB for a 7B model) and frees it immediately after attention. Passing =offload_io_weights=True= keeps frozen =embed_tokens= and =lm_head= in host RAM while decoder layers run.
-5. *Exact gradients.* Tiles split rows and chunks split heads, so nothing is approximated: in float32 every LoRA gradient matches stock autograd within 4e-7, and in 4-bit NF4 QLoRA gradients match stock =bitsandbytes= + =peft= at a global cosine of 0.99985 (Qwen2.5-1.5B, 2,048 tokens) and 0.99967 (Qwen2.5-7B, 1,024 tokens).
+5. *Exact gradients.* Tiles split rows and chunks split heads, so nothing is estimated: in float32 every LoRA gradient matches stock autograd within 4e-7, and in 4-bit NF4 QLoRA gradients match stock =bitsandbytes= + =peft= at a global cosine of 0.99985 (Qwen2.5-1.5B, 2,048 tokens) and 0.99967 (Qwen2.5-7B, 1,024 tokens).
 
 * Python
 
@@ -126,11 +166,11 @@ So the gate changed, not the code: osmose now passes FlashAttention's own test r
 
 * Boundaries
 
-- *LoRA, QLoRA and full fine-tuning.* osmose removes activation memory, not weight or optimizer memory. LoRA keeps the base weights frozen in bf16 (2 bytes per parameter) and adds a few million trainable ones. QLoRA (4-bit NF4 =bitsandbytes= =Linear4bit= base weights) is supported natively: the pre-norm attention path dequantizes only the active single layer's =o_proj= weight transiently (about 25 MiB on a 7B model, freed immediately per layer) while streaming all other projections and the MLP through =Linear4bit= + LoRA. Full fine-tuning with AdamW in mixed precision still needs about 16 bytes per parameter (bf16 weights and gradients, float32 master copy and two moments) before a single activation.
+- *LoRA, QLoRA and full fine-tuning.* osmose removes activation memory, not weight or optimizer memory. LoRA keeps the base weights frozen in bf16 (2 bytes per parameter) and adds a few million trainable ones. QLoRA (4-bit NF4 =bitsandbytes= =Linear4bit= base weights) runs natively: the pre-norm attention path dequantizes only the active single layer's =o_proj= weight transiently (about 25 MiB on a 7B model, freed immediately per layer) while streaming all other projections and the MLP through =Linear4bit= + LoRA. Full fine-tuning with AdamW in mixed precision still needs about 16 bytes per parameter (bf16 weights and gradients, float32 master copy and two moments) before a single activation.
 - *What fits.* Weights plus three full-length activations (S x hidden x 2 bytes each) plus one attention head chunk must fit on the GPU (and with =offload_io_weights=True=, frozen =embed_tokens= and =lm_head= move to host RAM during decoder layers). Measured: bf16 LoRA on a 1.5B model to 262,144 tokens in 7.27 GiB on an 8 GB card; 4-bit NF4 QLoRA on a 7.6B model (Qwen2.5-7B, 15.2 GiB in bf16) to 65,536 tokens in 6.20 GiB and 131,072 tokens in 7.08 GiB on the same 8 GB card (128x the 1,024-token stock QLoRA ceiling, with =benchmarks/repro_8gb_7b_qlora_128k.py=); and bf16 LoRA on a 30B model to 524,288 tokens on one H200 (139.8 GiB). By the same arithmetic, untested: full fine-tuning fits about 0.3B parameters in 8 GB, 1B in 24 GB and 7B in 140 GB.
-- *Host RAM.* In RAM-only mode, pinned host memory is (layers / checkpoint_stride + checkpoint_stride - 2) x S x hidden x 2 bytes: 6.75 GiB for 28 layers, stride 4, 262,144 tokens and hidden 1,536. Pinned memory cannot be swapped, so leave headroom. With =nvme_dir= set, pinned host RAM is fixed at two DMA staging buffers (2 x S x hidden x 2 bytes: 1.75 GiB at 131,072 tokens and hidden 3,584), while cold checkpoints spill asynchronously to NVMe (24.50 GiB file unlinked on exit, keeping total host RSS at 5.38 GiB on a 15 GiB machine).
+- *Host RAM.* In RAM-only mode, pinned host memory is (layers / checkpoint_stride + checkpoint_stride - 2) x S x hidden x 2 bytes: 6.75 GiB for 28 layers, stride 4, 262,144 tokens and hidden 1,536. Pinned memory cannot be paged out, so leave headroom. With =nvme_dir= set, pinned host RAM is fixed at two DMA staging buffers (2 x S x hidden x 2 bytes: 1.75 GiB at 131,072 tokens and hidden 3,584), while cold checkpoints spill asynchronously to NVMe (24.50 GiB file unlinked on exit, keeping total host RSS at 5.38 GiB on a 15 GiB machine).
 - *PCIe generation.* L* scales with 1 / W. A Gen3 x16 slot or a card on a x8 link roughly doubles it; at lengths past L* the speed is the same.
-- *Full and sliding-window attention.* Only full-attention layers are quadratic. A sliding-window layer of window w costs time linear in S, so its copy hides under the layer's projections and MLP, which on today's GPUs are already longer than the copy; the quadratic crossover argument applies to the full layers.
+- *Full and sliding-window attention.* Only full-attention layers are quadratic. A sliding-window layer of window w costs time linear in S, so its copy hides under the layer's projections and MLP, which on today's GPUs are already longer than the copy; the quadratic crossover argument holds for the full layers.
 - *Scope.* One sequence per step (batch 1), causal masks only (no padding or document masks inside the sequence), Llama-style decoders (Llama, Qwen2, Qwen3) and sandwich-norm decoders with a gated attention output. Throughput is lower than stock at short lengths, where stock fits: recomputation and head chunking cost compute.
 
 * Companion
