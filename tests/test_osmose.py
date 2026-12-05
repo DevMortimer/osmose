@@ -191,6 +191,183 @@ def test_unsupported_model_fails_early():
         osmose.wrap_model(torch.nn.Linear(2, 2))
 
 
+def _tiny_v2(num_kv_heads: int, dtype: torch.dtype, lora: bool = True, num_layers: int = 3):
+    torch.manual_seed(0)
+    cfg = transformers.Qwen2Config(
+        vocab_size=256,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=num_layers,
+        num_attention_heads=4,
+        num_key_value_heads=num_kv_heads,
+        tie_word_embeddings=False,
+    )
+    model = transformers.Qwen2ForCausalLM(cfg)
+    model.config._attn_implementation = "eager" if dtype == torch.float64 else "sdpa"
+    if lora:
+        model = peft.get_peft_model(
+            model,
+            peft.LoraConfig(
+                r=4,
+                lora_alpha=8,
+                lora_dropout=0.0,
+                task_type="CAUSAL_LM",
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            ),
+        )
+        with torch.no_grad():
+            for n, p in model.named_parameters():
+                if "lora_B" in n:
+                    p.normal_(0.0, 0.02)
+    return model.to(dtype=dtype).eval()
+
+
+@pytest.mark.parametrize("num_kv_heads,dtype", [(2, torch.float32), (4, torch.float32), (2, torch.float64)])
+def test_v2_tile_tokens_256_at_2048_matches_stock_and_repeats(num_kv_heads, dtype, tmp_path):
+    model = _tiny_v2(num_kv_heads=num_kv_heads, dtype=dtype, lora=True, num_layers=2)
+    S = 2048
+    ids = torch.randint(3, 250, (1, S), generator=torch.Generator().manual_seed(17))
+    labels = ids.clone()
+    labels[:, :64] = -100
+
+    model.zero_grad(set_to_none=True)
+    ref_loss = model(input_ids=ids, labels=labels, use_cache=False).loss
+    ref_loss.backward()
+    ref = grads(model)
+
+    model.zero_grad(set_to_none=True)
+    engine = osmose.wrap_model(
+        model,
+        tile_tokens=256,
+        tile_size=256,
+        head_tile_size=256,
+        checkpoint_stride=2,
+        nvme_dir=tmp_path,
+        preflight=True,
+    )
+    m1 = engine.step(ids, labels)
+    g1 = grads(model)
+
+    assert abs(m1.loss - ref_loss.item()) < 1e-5
+    assert ref.keys() == g1.keys() and len(ref) > 0
+    assert list(tmp_path.glob("osmose_v2_*")) == []
+    a = torch.cat([ref[k].double().reshape(-1) for k in sorted(ref)])
+    b = torch.cat([g1[k].double().reshape(-1) for k in sorted(g1)])
+    cos = float((torch.dot(a, b) / (a.norm() * b.norm())).item())
+    assert cos > 0.9999, f"v2 global gradient cosine {cos:.8f} <= 0.9999"
+    if dtype == torch.float64:
+        assert cos > 0.99999999, f"fp64 cosine {cos:.12f}"
+        for k in ref:
+            torch.testing.assert_close(g1[k], ref[k], atol=1e-8, rtol=1e-6, msg=k)
+
+    # Bitwise repeatability across two v2 runs (fixed tile reduction order).
+    model.zero_grad(set_to_none=True)
+    m2 = engine.step(ids, labels)
+    g2 = grads(model)
+    assert m1.loss == m2.loss
+    for k in g1:
+        assert torch.equal(g1[k], g2[k]), f"non-deterministic gradient on {k}"
+
+
+def test_v2_non_divisible_tiles_and_full_finetune():
+    model = _tiny_v2(num_kv_heads=2, dtype=torch.float32, lora=False, num_layers=3)
+    S = 300
+    ids = torch.randint(3, 250, (1, S), generator=torch.Generator().manual_seed(23))
+    labels = ids.clone()
+    labels[:, :15] = -100
+
+    model.zero_grad(set_to_none=True)
+    ref_loss = model(input_ids=ids, labels=labels, use_cache=False).loss
+    ref_loss.backward()
+    ref = grads(model)
+
+    model.zero_grad(set_to_none=True)
+    m = osmose.wrap_model(
+        model, tile_tokens=110, tile_size=64, head_tile_size=75, checkpoint_stride=2, preflight=True,
+    ).step(ids, labels)
+    got = grads(model)
+
+    assert abs(m.loss - ref_loss.item()) < 1e-5
+    a = torch.cat([ref[k].double().reshape(-1) for k in sorted(ref)])
+    b = torch.cat([got[k].double().reshape(-1) for k in sorted(got)])
+    cos = float((torch.dot(a, b) / (a.norm() * b.norm())).item())
+    assert cos > 0.9999
+
+
+def test_preflight_budget_and_refusal(tmp_path):
+    model = _tiny_v2(num_kv_heads=2, dtype=torch.bfloat16, lora=True, num_layers=4)
+    rep = osmose.preflight_budget(model, seq_len=2048, tile_tokens=256, nvme_dir=tmp_path, checkpoint_stride=1)
+    assert rep.ok is True
+    assert rep.boundary_slots == 4 + 1
+    assert rep.boundary_slot_bytes == 2048 * 32 * 2
+    assert rep.disk_required_bytes >= rep.boundary_total_bytes
+    assert rep.pinned_staging_bytes > 0
+
+    # Absurd sequence length must refuse cleanly before any allocation.
+    huge = osmose.preflight_budget(model, seq_len=10**12, tile_tokens=16384, nvme_dir=None, checkpoint_stride=1)
+    assert huge.ok is False and "insufficient" in huge.reason
+    ids = torch.randint(3, 250, (1, 16))
+    with pytest.raises(MemoryError, match="insufficient"):
+        osmose.wrap_model(model, tile_tokens=8, checkpoint_stride=1, ram_headroom_gib=1e9, preflight=True).step(ids, ids)
+
+
+def test_v2_qlora_4bit_cuda_parity(tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for v2 bitsandbytes NF4 QLoRA parity check")
+    bnb = pytest.importorskip("bitsandbytes")
+
+    torch.manual_seed(0)
+    cfg = transformers.Qwen2Config(
+        vocab_size=512, hidden_size=256, intermediate_size=512, num_hidden_layers=3,
+        num_attention_heads=8, num_key_value_heads=2, tie_word_embeddings=False,
+    )
+    base = transformers.Qwen2ForCausalLM(cfg).to(dtype=torch.bfloat16)
+    base.config._attn_implementation = "sdpa"
+    targets = {"q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"}
+    for parent in base.modules():
+        for name, child in list(parent.named_children()):
+            if name in targets and isinstance(child, torch.nn.Linear):
+                q = bnb.nn.Linear4bit(
+                    child.in_features, child.out_features, bias=child.bias is not None,
+                    compute_dtype=torch.bfloat16, compress_statistics=True, quant_type="nf4",
+                )
+                q.load_state_dict(child.state_dict())
+                setattr(parent, name, q)
+    base = base.cuda()
+    model = peft.get_peft_model(base, peft.LoraConfig(
+        r=8, lora_alpha=16, lora_dropout=0.0, task_type="CAUSAL_LM", target_modules=sorted(targets),
+    ))
+    with torch.no_grad():
+        for n, p in model.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0.0, 0.02)
+    model.eval()
+
+    ids = torch.randint(3, 500, (1, 2048), device="cuda", generator=torch.Generator(device="cuda").manual_seed(11))
+    labels = ids.clone()
+    labels[:, :64] = -100
+
+    model.zero_grad(set_to_none=True)
+    ref_loss = model(input_ids=ids, labels=labels, use_cache=False).loss
+    ref_loss.backward()
+    ref = grads(model)
+
+    model.zero_grad(set_to_none=True)
+    m = osmose.wrap_model(
+        model, tile_tokens=256, tile_size=256, head_tile_size=512,
+        checkpoint_stride=2, nvme_dir=tmp_path, offload_io_weights=True, preflight=True,
+    ).step(ids, labels)
+    got = grads(model)
+
+    assert abs(m.loss - ref_loss.item()) < 5e-3
+    assert ref.keys() == got.keys() and len(ref) == 3 * 7 * 2
+    assert list(tmp_path.glob("osmose_v2_*")) == []
+    a = torch.cat([ref[k].double().reshape(-1) for k in sorted(ref)])
+    b = torch.cat([got[k].double().reshape(-1) for k in sorted(got)])
+    cos = float((torch.dot(a, b) / (a.norm() * b.norm())).item())
+    assert cos > 0.9995, f"v2 QLoRA global gradient cosine {cos:.6f} <= 0.9995"
+
+
 def load(name):
     return json.loads((ROOT / "benchmarks" / name).read_text())
 

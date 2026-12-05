@@ -393,8 +393,34 @@ def run_tiled_streamed_fwd_bwd(
     attn_backend: str | None = None,
     nvme_dir: str | Path | None = None,
     offload_io_weights: bool = False,
+    tile_tokens: int | None = None,
+    preflight: bool = True,
+    spill_working_to_nvme: bool | str = "auto",
+    ram_headroom_gib: float = 1.0,
+    disk_headroom_gib: float = 2.0,
+    max_layers: int | None = None,
 ) -> StepMetrics:
     """One exact forward and backward over (input_ids, labels), accumulating into each trainable parameter's .grad."""
+    if tile_tokens is not None:
+        from .v2 import run_v2_tiled_fwd_bwd
+
+        return run_v2_tiled_fwd_bwd(
+            model,
+            input_ids,
+            labels,
+            tile_tokens=tile_tokens,
+            tile_size=tile_size,
+            head_tile_size=min(head_tile_size, 1024) if head_tile_size == 2048 else head_tile_size,
+            checkpoint_stride=checkpoint_stride,
+            attn_backend=attn_backend,
+            nvme_dir=nvme_dir,
+            offload_io_weights=offload_io_weights,
+            preflight=preflight,
+            spill_working_to_nvme=spill_working_to_nvme,
+            ram_headroom_gib=ram_headroom_gib,
+            disk_headroom_gib=disk_headroom_gib,
+            max_layers=max_layers,
+        )
     adapter = adapt_hf_model(model)
     backend = attn_backend or detect_flash_backend()
     B, S = input_ids.shape
@@ -553,6 +579,12 @@ class TiledTransformerEngine:
         attn_backend: str | None = None,
         nvme_dir: str | Path | None = None,
         offload_io_weights: bool = False,
+        tile_tokens: int | None = None,
+        preflight: bool = True,
+        spill_working_to_nvme: bool | str = "auto",
+        ram_headroom_gib: float = 1.0,
+        disk_headroom_gib: float = 2.0,
+        max_layers: int | None = None,
     ) -> None:
         self.model = model
         self.config = dict(
@@ -563,6 +595,12 @@ class TiledTransformerEngine:
             attn_backend=attn_backend,
             nvme_dir=nvme_dir,
             offload_io_weights=offload_io_weights,
+            tile_tokens=tile_tokens,
+            preflight=preflight,
+            spill_working_to_nvme=spill_working_to_nvme,
+            ram_headroom_gib=ram_headroom_gib,
+            disk_headroom_gib=disk_headroom_gib,
+            max_layers=max_layers,
         )
 
     def step(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None) -> StepMetrics:

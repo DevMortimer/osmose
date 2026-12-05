@@ -9,10 +9,12 @@ from .streamer import (
     run_attention_bshd,
 )
 from .tiled import StepMetrics, TiledTransformerEngine, run_tiled_streamed_fwd_bwd, wrap_model
+from .v2 import BudgetReport, preflight_budget, run_v2_tiled_fwd_bwd
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
+    "BudgetReport",
     "OsmoseStreamer",
     "StepMetrics",
     "StreamTelemetry",
@@ -20,7 +22,9 @@ __all__ = [
     "adapt_hf_model",
     "dequantize_4bit_weight",
     "detect_flash_backend",
+    "preflight_budget",
     "run_attention_bshd",
     "run_tiled_streamed_fwd_bwd",
+    "run_v2_tiled_fwd_bwd",
     "wrap_model",
 ]

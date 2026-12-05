@@ -64,6 +64,22 @@ Two more things to know. Long sequences still take time: one 262,144-token step 
 
 One process, batch 1, no context parallelism. On the same cards stock PyTorch with gradient checkpointing runs out of GPU memory at 4,096 tokens (Qwen2.5-1.5B bf16 LoRA on RTX 3060 Ti), 2,048 tokens (Qwen2.5-7B 4-bit QLoRA on RTX 3060 Ti, fitting 1,024 tokens in 7.26 GiB), and 65,536 tokens (30B on H200). Copy time hidden is 1 minus the time the GPU waited for a copy, divided by the time the copies took; the 1.5B 262K and H200 rows used the host-side wait (which can only overstate stall), while the 7B QLoRA rows use the GPU-clock definition. Receipts: [[file:benchmarks/rtx3060ti_262k.json][rtx3060ti_262k.json]], [[file:benchmarks/rtx3060ti_7b_qlora_128k.json][rtx3060ti_7b_qlora_128k.json]], [[file:benchmarks/h200_30b_long_context.json][h200_30b_long_context.json]].
 
+** Flat-VRAM sequence tiling (osmose v2)
+
+Passing =tile_tokens=16384= switches from v1 (full-sequence head chunking) to v2 (layer-major outer, tile-minor inner sequence tiling with online log-sum-exp forward and deterministic KV-outer fp32 backward). Peak GPU activation memory becomes O(1) in sequence length: only one tile of Q, K, V and 1,024-token LM-head logits live on the GPU at a time, while pinned host staging stays fixed at 0.376 GiB. =preflight_budget(model, seq_len, tile_tokens, nvme_dir)= checks host RAM and disk headroom before allocating.
+
+| GPU and model | Tokens | Scope (honest label) | Peak GPU memory | Pinned host RAM | PCIe stall | Copy time hidden | Measured time (extrapolated 28-layer) |
+|---------------+--------+----------------------+-----------------+-----------------+------------+------------------+---------------------------------------|
+| RTX 3060 Ti 8 GB, Qwen2.5-1.5B bf16 LoRA r16 | 65,536 | Full 28-layer step + AdamW | 4.982 GiB | 0.376 GiB | 0.1851% | 93.33% | 192.45 s (6.87 s/layer) |
+| RTX 3060 Ti 8 GB, Qwen2.5-1.5B bf16 LoRA r16 | 262,144 | Measured 2-layer fwd+bwd trace | 4.983 GiB | 0.376 GiB | 0.0231% | 99.53% | 110.47 s, 55.23 s/layer (est 1,546.5 s) |
+| RTX 3060 Ti 8 GB, Qwen2.5-1.5B bf16 LoRA r16 | 524,288 | Measured 2-layer fwd+bwd trace | 4.985 GiB | 0.376 GiB | 0.0077% | 99.88% | 326.24 s, 163.12 s/layer (est 4,567.3 s) |
+| RTX 3060 Ti 8 GB, Qwen2.5-1.5B bf16 LoRA r16 | 1,048,576 | Measured 1-layer fwd+bwd trace | 4.989 GiB | 0.376 GiB | 0.0008% | 99.98% | 819.80 s, 819.80 s/layer (est 22,954.5 s) |
+| A100-SXM4-40GB, Qwen2.5-1.5B bf16 LoRA r16 | 65,536 | Full 28-layer step + AdamW | 5.000 GiB | 0.376 GiB | 1.1764% | 84.35% | 71.81 s (2.56 s/layer) |
+| A100-SXM4-40GB, Qwen2.5-1.5B bf16 LoRA r16 | 131,072 | Full 28-layer step + AdamW | 5.001 GiB | 0.376 GiB | 0.9046% | 92.75% | 157.68 s (5.63 s/layer) |
+| A100-SXM4-40GB, Qwen2.5-1.5B bf16 LoRA r16 | 262,144 | Full 28-layer step + AdamW | 5.002 GiB | 0.376 GiB | 0.6743% | 96.57% | 381.01 s (13.61 s/layer) |
+
+Across a 16x length jump from 65,536 to 1,048,576 tokens on an 8 GB RTX 3060 Ti, peak GPU VRAM rose by only 7 MiB (4.982 to 4.989 GiB, down from 7.27 GiB in v1 at 262k) with 99.98% of PCIe copy time hidden behind attention compute. On the 1M RTX 3060 Ti trace, NVMe spill peaked at 15.0 GiB and unlinked cleanly back to 34.46 GiB free on exit. The 262k, 524k and 1M RTX 3060 Ti rows are per-layer forward+backward calibration traces rather than completed 28-layer steps; the A100 524k and 1M runs were interrupted by cloud A100 capacity refusal (HTTP 503) and are recorded honestly in the receipts. Receipts: [[file:benchmarks/rtx3060ti_v2_flat_vram.json][rtx3060ti_v2_flat_vram.json]], [[file:benchmarks/a100_v2_1m_flat_vram.json][a100_v2_1m_flat_vram.json]].
+
 ** Head to head on one 8 GB card
 
 Qwen2.5-1.5B, LoRA r16 on all linear layers, bf16, one RTX 3060 Ti (8 GB, PCIe Gen4), one process per cell, host RAM limited to 12 GiB of a 15 GiB machine. PCIe stall is GPU-clock time the GPU waited for a copy, as a share of the step.
@@ -114,6 +130,7 @@ Past L* the transfer vanishes behind compute, and it stays hidden at every longe
 3. *Host streaming and NVMe cold ring.* One layer-boundary activation per =checkpoint_stride= layers is copied to pinned host RAM on a separate CUDA stream during the forward. The backward recomputes each block from its checkpoint, reuses the finished gradient buffer as the H2D destination, and pulls the next layer's input back one layer ahead. Passing =nvme_dir= bounds pinned host RAM to two DMA staging buffers (one D2H, one H2D) and spills cold checkpoints asynchronously to a preallocated NVMe ring file that is unlinked on exit.
 4. *Native 4-bit QLoRA.* Base weights stored as =bitsandbytes= =Linear4bit= (NF4 double quantization) run through =Linear4bit= + LoRA for every projection and MLP; for the column-sliced pre-norm =o_proj=, osmose transiently dequantizes only the active layer's =o_proj= weight (about 25 MiB for a 7B model) and frees it immediately after attention. Passing =offload_io_weights=True= keeps frozen =embed_tokens= and =lm_head= in host RAM while decoder layers run.
 5. *Exact gradients.* Tiles split rows and chunks split heads, so nothing is estimated: in float32 every LoRA gradient matches stock autograd within 4e-7, and in 4-bit NF4 QLoRA gradients match stock =bitsandbytes= + =peft= at a global cosine of 0.99985 (Qwen2.5-1.5B, 2,048 tokens) and 0.99967 (Qwen2.5-7B, 1,024 tokens).
+6. *Sequence-tiled O(1)-VRAM mode (v2).* Passing =tile_tokens=16384= keeps default v1 untouched when omitted, and runs layer-major outer, tile-minor inner execution when set: 4-bit QLoRA weights dequantize at most once per sweep, attention uses single-GPU ring-over-time online log-sum-exp forward and deterministic KV-outer fp32 backward with double-buffered async H2D/D2H streams, the LM head chunks cross-entropy at 1,024 tokens, and =preflight_budget= refuses cleanly before allocating if host RAM or NVMe headroom is insufficient. In float64 at S=2,048 with =tile_tokens=256=, LoRA gradients match stock autograd at cosine > 0.99999999 and repeat bit-for-bit across runs.
 
 * Python
 
