@@ -32,13 +32,13 @@ def disk_free_gib(path: Path) -> float:
     return shutil.disk_usage(path).free / 2**30
 
 
-def load_1_5b_lora(model_id: str = "Qwen/Qwen2.5-1.5B"):
+def load_1_5b_lora(model_id: str = "Qwen/Qwen2.5-1.5B", lora_dropout: float = 0.0):
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForCausalLM
 
     base = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, attn_implementation="sdpa").cuda()
     lora = LoraConfig(
-        r=16, lora_alpha=32, lora_dropout=0.0, bias="none", task_type="CAUSAL_LM",
+        r=16, lora_alpha=32, lora_dropout=lora_dropout, bias="none", task_type="CAUSAL_LM",
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
     model = get_peft_model(base, lora)

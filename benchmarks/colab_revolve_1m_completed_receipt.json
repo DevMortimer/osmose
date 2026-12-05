@@ -1,0 +1,125 @@
+{
+  "schema": "osmose_revolve_colab_completed_v1",
+  "timestamp_utc": "2026-12-05T22:04:23Z",
+  "gpu_name": "NVIDIA L4",
+  "hardware": {
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "nvidia_smi": "NVIDIA L4, 23034 MiB, 580.82.07"
+  },
+  "parity_cuda_28_layer_32768_tokens": {
+    "gpu": "NVIDIA L4",
+    "seq_len": 32768,
+    "layers": 28,
+    "revolve_slots": 6,
+    "dropout_0": {
+      "loss_stride1": 12.474398010479293,
+      "loss_revolve": 12.474398010479293,
+      "loss_abs_diff": 0.0,
+      "grad_max_abs_diff": 0.0003657490015029907,
+      "grad_max_abs": 0.14991675317287445,
+      "weight_max_abs_diff_after_adamw": 0.00019994471222162247,
+      "stride1_ring_gib": 2.719,
+      "revolve_ring_gib": 0.75
+    },
+    "dropout_0.1": {
+      "loss_stride1": 12.47520991012299,
+      "loss_revolve": 12.47520991012299,
+      "loss_abs_diff": 0.0,
+      "grad_max_abs_diff": 0.0004517752677202225,
+      "grad_max_abs": 0.14965561032295227,
+      "weight_max_abs_diff_after_adamw": 0.0001999158994294703,
+      "stride1_ring_gib": 2.719,
+      "revolve_ring_gib": 0.75
+    },
+    "peak_vram_gib": 5.206
+  },
+  "completed_28_layer_adamw_steps": [
+    {
+      "model_id": "Qwen/Qwen2.5-1.5B",
+      "mode": "bf16_lora_r16",
+      "revolve_slots": 6,
+      "budget": {
+        "revolve_slots": 6,
+        "forward_evals": 49,
+        "max_forwards_per_layer": 2,
+        "boundary_slot_gib": 0.75,
+        "revolve_ring_slots": 8,
+        "revolve_ring_gib": 6.0,
+        "store_everything_ring_slots": 29,
+        "store_everything_ring_gib": 21.75
+      },
+      "seq_len": 262144,
+      "scope": "full_step_28_layers",
+      "layers_run": 28,
+      "step_seconds": 1739.3,
+      "fwd_seconds": 430.25,
+      "bwd_seconds": 1308.98,
+      "loss": 12.56382,
+      "grad_norm": 2.19664,
+      "peak_vram_gib": 5.002,
+      "nvme_file_gib": 6.0,
+      "nvme_cleaned_up": true,
+      "optimizer_step_completed": true,
+      "pinned_host_gib": 0.376,
+      "overlap_efficiency": 0.977,
+      "attn_backend": "aten_flash_v2"
+    }
+  ],
+  "not_completed": [
+    {
+      "model_id": "Qwen/Qwen2.5-1.5B",
+      "mode": "bf16_lora_r16",
+      "seq_len": 1048576,
+      "status": "AWAITING_A100_CAPACITY",
+      "reason": "A100 returned HTTP 503 on every attempt; the L4 needs about 505 s per layer at this length, an estimated 4 to 5 hours, past the Colab session lifetime",
+      "budget": {
+        "revolve_slots": 6,
+        "forward_evals": 49,
+        "max_forwards_per_layer": 2,
+        "boundary_slot_gib": 3.0,
+        "revolve_ring_slots": 8,
+        "revolve_ring_gib": 24.0,
+        "store_everything_ring_slots": 29,
+        "store_everything_ring_gib": 87.0
+      }
+    },
+    {
+      "model_id": "Qwen/Qwen2.5-7B",
+      "mode": "4bit_nf4_qlora_r16",
+      "seq_len": 131072,
+      "status": "NOT_COMPLETED_L4_BUDGET",
+      "reason": "the L4 worker was lost before the 28-layer step finished (over 25 minutes); no number recorded"
+    },
+    {
+      "model_id": "Qwen/Qwen2.5-7B",
+      "mode": "4bit_nf4_qlora_r16",
+      "seq_len": 262144,
+      "status": "NOT_RUN"
+    },
+    {
+      "model_id": "Qwen/Qwen2.5-7B",
+      "mode": "4bit_nf4_qlora_r16",
+      "seq_len": 524288,
+      "status": "NOT_RUN"
+    }
+  ],
+  "l4_one_layer_calibration_1_5b": [
+    {
+      "seq_len": 131072,
+      "layers_run": 1,
+      "step_seconds": 31.16,
+      "fwd_seconds": 8.31,
+      "bwd_seconds": 22.85,
+      "peak_vram_gib": 5.001
+    },
+    {
+      "seq_len": 262144,
+      "layers_run": 1,
+      "step_seconds": 67.8,
+      "fwd_seconds": 17.69,
+      "bwd_seconds": 50.1,
+      "peak_vram_gib": 5.002
+    }
+  ]
+}

@@ -399,6 +399,7 @@ def run_tiled_streamed_fwd_bwd(
     spill_working_to_nvme: bool | str = "auto",
     ram_headroom_gib: float = 1.0,
     min_free_disk_gib: float = 4.0,
+    disk_headroom_gib: float | None = None,
     max_layers: int | None = None,
 ) -> StepMetrics:
     """One exact forward and backward over (input_ids, labels), accumulating into each trainable parameter's .grad."""
@@ -421,6 +422,7 @@ def run_tiled_streamed_fwd_bwd(
             spill_working_to_nvme=spill_working_to_nvme,
             ram_headroom_gib=ram_headroom_gib,
             min_free_disk_gib=min_free_disk_gib,
+            disk_headroom_gib=disk_headroom_gib,
             max_layers=max_layers,
         )
     if revolve_slots is not None:
@@ -589,6 +591,7 @@ class TiledTransformerEngine:
         spill_working_to_nvme: bool | str = "auto",
         ram_headroom_gib: float = 1.0,
         min_free_disk_gib: float = 4.0,
+        disk_headroom_gib: float | None = None,
         max_layers: int | None = None,
     ) -> None:
         self.model = model
@@ -606,6 +609,7 @@ class TiledTransformerEngine:
             spill_working_to_nvme=spill_working_to_nvme,
             ram_headroom_gib=ram_headroom_gib,
             min_free_disk_gib=min_free_disk_gib,
+            disk_headroom_gib=disk_headroom_gib,
             max_layers=max_layers,
         )
 

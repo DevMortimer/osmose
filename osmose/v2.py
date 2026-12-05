@@ -213,14 +213,18 @@ def preflight_budget(
     spill_working_to_nvme: bool | str = "auto",
     ram_headroom_gib: float = 1.0,
     min_free_disk_gib: float = 4.0,
+    disk_headroom_gib: float | None = None,
     max_layers: int | None = None,
     check_available: bool = True,
 ) -> BudgetReport:
     """Compute exact host RAM, NVMe disk, and flat GPU activation bytes before allocating.
 
     `revolve_slots` replaces `checkpoint_stride`: that many saved boundaries plus a working and a gradient slot.
-    NVMe must keep `min_free_disk_gib` free after the ring file is allocated.
+    NVMe must keep `min_free_disk_gib` free after the ring file is allocated; `disk_headroom_gib` is the older name
+    for it and wins when given.
     """
+    if disk_headroom_gib is not None:
+        min_free_disk_gib = disk_headroom_gib
     if seq_len <= 0 or tile_tokens <= 0:
         raise ValueError(f"seq_len ({seq_len}) and tile_tokens ({tile_tokens}) must be positive")
     adapter = adapt_hf_model(model)
@@ -1541,6 +1545,7 @@ def run_v2_tiled_fwd_bwd(
     spill_working_to_nvme: bool | str = "auto",
     ram_headroom_gib: float = 1.0,
     min_free_disk_gib: float = 4.0,
+    disk_headroom_gib: float | None = None,
     max_layers: int | None = None,
 ):
     """Run one O(1)-VRAM sequence-tiled forward + backward pass (Osmose v2).
@@ -1579,7 +1584,7 @@ def run_v2_tiled_fwd_bwd(
         batch_size=B, dtype=dtype, head_tile_size=head_tile,
         checkpoint_stride=stride, revolve_slots=revolve_slots, spill_working_to_nvme=spill_working_to_nvme,
         ram_headroom_gib=ram_headroom_gib, min_free_disk_gib=min_free_disk_gib,
-        max_layers=num_layers, check_available=preflight,
+        disk_headroom_gib=disk_headroom_gib, max_layers=num_layers, check_available=preflight,
     )
     if preflight and not budget.ok:
         raise MemoryError(budget.reason)

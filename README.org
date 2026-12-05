@@ -85,6 +85,19 @@ Passing =tile_tokens=16384= switches from v1 (full-sequence head chunking) to v2
 
 Across a 16x length jump from 65,536 to 1,048,576 tokens on an 8 GB RTX 3060 Ti, peak GPU VRAM rose by only 7 MiB (4.982 to 4.989 GiB, down from 7.27 GiB in v1 at 262k) with 99.98% of PCIe copy time hidden behind attention compute. On the 1M RTX 3060 Ti trace, NVMe spill peaked at 15.0 GiB and unlinked cleanly back to 34.46 GiB free on exit. The 262k, 524k and 1M RTX 3060 Ti rows are per-layer forward+backward calibration traces rather than completed 28-layer steps; the A100 524k and 1M runs were interrupted by cloud A100 capacity refusal (HTTP 503) and are recorded honestly in the receipts. On the same card, Qwen2.5-7B 4-bit QLoRA (5.317 GiB of weights) held 6.353 to 6.356 GiB peak from 65,536 to 524,288 tokens, a 3 MiB rise across an 8x length jump and under the 7.3 GiB line. That is 4x the 131,072-token ceiling of v1 and 256x the 2,048 tokens where stock PyTorch crashes on this card. Only the 65,536 row is a completed 28-layer step; the 524,288 row is a one-layer trace whose NVMe spill peaked at 17.5 GiB (with spill, ring files unlinked on exit and 34.45 GiB free restored). A full 28-layer 7B step at 524,288 tokens would need about 28 x 3.5 GiB of layer checkpoints and is not claimed. Receipts: [[file:benchmarks/rtx3060ti_v2_flat_vram.json][rtx3060ti_v2_flat_vram.json]], [[file:benchmarks/rtx3060ti_v2_7b_qlora_flat_vram.json][rtx3060ti_v2_7b_qlora_flat_vram.json]], [[file:benchmarks/a100_v2_1m_flat_vram.json][a100_v2_1m_flat_vram.json]].
 
+** Completed Revolve steps on a cloud GPU
+
+The earlier 3060 Ti rows at 262,144, 524,288 and 1,048,576 tokens are per-layer traces. This section lists steps that ran all 28 layers and finished an AdamW update, using =revolve_slots=6=.
+
+| GPU | Model | Tokens | Peak GPU memory | Step time | NVMe ring | Result |
+|-----+-------+--------+-----------------+-----------+-----------+--------|
+| L4 | Qwen2.5-1.5B, LoRA r16 | 32,768 | 5.206 GiB | not timed | 0.75 GiB (2.72 GiB when storing every layer) | same loss as storing every layer, with and without LoRA dropout |
+| L4 | Qwen2.5-1.5B, LoRA r16 | 262,144 | 5.002 GiB | 1,739 s | 6.0 GiB, deleted on exit | completed, loss 12.564, finite gradients |
+| A100 | Qwen2.5-1.5B, LoRA r16 | 1,048,576 | not run | not run | 24 GiB planned | waiting for A100 capacity |
+| L4 | Qwen2.5-7B, 4-bit QLoRA r16 | 131,072 | not run | not run | 7 GiB planned | the 25 minute budget ran out before the step finished |
+
+The parity check ran on the real GPU: the loss matched exactly, the largest LoRA gradient difference was 0.0005 against gradients near 0.15, and the weights after one AdamW step differed by at most 0.0002. Those small differences are bf16 rounding in the attention backward pass. The 1,048,576-token step is not claimed: an L4 needs about 500 s per layer at that length, which is 4 to 5 hours and longer than a Colab session lives, and every A100 request was refused (HTTP 503). The ring size is a calculation, not a measurement: 8 slots of 3 GiB is 24 GiB, against 87 GiB for 29 slots. Receipt: [[file:benchmarks/colab_revolve_1m_completed_receipt.json][colab_revolve_1m_completed_receipt.json]].
+
 ** Head to head on one 8 GB card
 
 Qwen2.5-1.5B, LoRA r16 on all linear layers, bf16, one RTX 3060 Ti (8 GB, PCIe Gen4), one process per cell, host RAM limited to 12 GiB of a 15 GiB machine. PCIe stall is GPU-clock time the GPU waited for a copy, as a share of the step.

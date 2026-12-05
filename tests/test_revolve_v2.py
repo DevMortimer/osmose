@@ -139,6 +139,18 @@ def test_preflight_counts_revolve_slots_exactly(fp32_model, tmp_path):
     assert rep.disk_required_bytes == 8 * 16384 and rep.ok  # 100 rows x 128 B padded to 4 KiB multiples
 
 
+def test_disk_headroom_gib_is_the_old_name_for_min_free_disk_gib(fp32_model, tmp_path):
+    kw = dict(seq_len=SEQ, tile_tokens=TILE, nvme_dir=tmp_path, revolve_slots=6)
+    free_gib = osmose.preflight_budget(fp32_model, **kw).disk_available_bytes / 2**30
+    assert osmose.preflight_budget(fp32_model, disk_headroom_gib=0.1, **kw).ok
+    assert not osmose.preflight_budget(fp32_model, disk_headroom_gib=free_gib + 1, **kw).ok
+    assert osmose.preflight_budget(fp32_model, disk_headroom_gib=0.1, min_free_disk_gib=free_gib + 1, **kw).ok
+    ids, labels = batch()
+    engine = osmose.wrap_model(copy.deepcopy(fp32_model), tile_tokens=TILE, nvme_dir=tmp_path, revolve_slots=6, disk_headroom_gib=free_gib + 1)
+    with pytest.raises(MemoryError):
+        engine.step(ids, labels)
+
+
 def test_one_million_token_boundary_footprint_on_a_qwen25_1p5b_shape():
     cfg = transformers.Qwen2Config(
         vocab_size=151936, hidden_size=1536, intermediate_size=8960, num_hidden_layers=28,

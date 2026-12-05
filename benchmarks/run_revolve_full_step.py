@@ -4,11 +4,11 @@ Qwen2.5-1.5B bf16 LoRA at 1,048,576 tokens, Qwen2.5-7B 4-bit NF4 QLoRA at 262,14
 its own subprocess so one cell's host memory and NVMe ring never leak into the next. Needs a CUDA host (L4, A100 or an
 8 GB RTX 3060 Ti) with enough free NVMe for the ring file listed under `budget`:
 
-    python benchmarks/run_revolve_full_step.py --out revolve_proof_receipt.json
+    python benchmarks/run_revolve_full_step.py --out benchmarks/revolve_proof_receipt.json
 
 Without a GPU, `--dry-run` records only the exact budgets and the schedule for each cell:
 
-    python benchmarks/run_revolve_full_step.py --dry-run --out revolve_proof_receipt.json
+    python benchmarks/run_revolve_full_step.py --dry-run --out benchmarks/revolve_proof_receipt.json
 """
 
 from __future__ import annotations
@@ -61,7 +61,8 @@ def budgets(model_id: str, seq_len: int, args: argparse.Namespace) -> dict:
 def worker(args: argparse.Namespace) -> None:
     from bench_v2_rtx3060ti import load_1_5b_lora, load_7b_qlora, run_cell
 
-    model_id, mode, seq_len = CELLS[args.cell]
+    model_id, mode, default_seq_len = CELLS[args.cell]
+    seq_len = args.seq_len or default_seq_len
     base, model = (load_1_5b_lora if "1.5B" in model_id else load_7b_qlora)(model_id)
     row = run_cell(
         model, model_id=model_id, mode=mode, seq_len=seq_len, tile_tokens=args.tile_tokens, tile_size=4096,
@@ -89,7 +90,10 @@ def driver(args: argparse.Namespace) -> None:
         ).stdout.strip()
         receipt["hardware"] = {"torch": torch.__version__, "cuda": torch.version.cuda, "nvidia_smi": smi}
         args.nvme_dir.mkdir(parents=True, exist_ok=True)
-    for i, (model_id, mode, seq_len) in enumerate(CELLS):
+    for i, (model_id, mode, default_seq_len) in enumerate(CELLS):
+        if args.only is not None and i != args.only:
+            continue
+        seq_len = args.seq_len or default_seq_len
         cell = {"model_id": model_id, "mode": mode, "seq_len": seq_len, "budget": budgets(model_id, seq_len, args)}
         if args.dry_run:
             cell["run"] = {"status": "NOT_RUN"}
@@ -98,7 +102,7 @@ def driver(args: argparse.Namespace) -> None:
                 row_out = Path(td) / "row.json"
                 cmd = [
                     sys.executable, __file__, "--worker", "--cell", str(i), "--row-out", str(row_out),
-                    "--nvme-dir", str(args.nvme_dir), "--tile-tokens", str(args.tile_tokens),
+                    "--seq-len", str(seq_len), "--nvme-dir", str(args.nvme_dir), "--tile-tokens", str(args.tile_tokens),
                     "--revolve-slots", str(args.revolve_slots), "--min-free-disk-gib", str(args.min_free_disk_gib),
                     "--max-nvme-gib", str(args.max_nvme_gib),
                 ]
@@ -111,13 +115,15 @@ def driver(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=Path("revolve_proof_receipt.json"))
+    ap.add_argument("--out", type=Path, default=Path("benchmarks/revolve_proof_receipt.json"))
     ap.add_argument("--nvme-dir", type=Path, default=Path("build/nvme_ring_revolve"))
     ap.add_argument("--tile-tokens", type=int, default=16384)
     ap.add_argument("--revolve-slots", type=int, default=6)
     ap.add_argument("--min-free-disk-gib", type=float, default=4.0)
     ap.add_argument("--max-nvme-gib", type=float, default=64.0)
     ap.add_argument("--cell-timeout-s", type=int, default=12 * 3600)
+    ap.add_argument("--only", type=int, help="run just this cell index")
+    ap.add_argument("--seq-len", type=int, help="override the token count of the selected cells")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--worker", action="store_true")
     ap.add_argument("--cell", type=int)
