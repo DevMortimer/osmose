@@ -4,26 +4,36 @@
 #+TITLE: osmose
 #+OPTIONS: toc:nil num:nil
 
-Train a language model on a whole book, a small codebase or an entire coding-agent session, on one GPU.
+Train a language model on a whole book with the 8 GB graphics card you already own, instead of hitting =CUDA out of memory= after a few pages.
 
-On an 8 GB gaming card, stock PyTorch runs out of memory at 2,048 to 4,096 tokens: a few pages. With osmose the same card trains on 131,072 tokens (a 7B model, 4-bit QLoRA) or 262,144 tokens (a 1.5B model, LoRA), and one H200 trains a 30B model on 524,288. The math is the same as stock training, and about 98% of the time spent moving data to and from RAM is hidden behind work the GPU was already doing.
+* Before and after
 
-* What you get
+One RTX 3060 Ti (8 GB) fine-tuning Qwen2.5-1.5B with LoRA. Same card, same model, same math. A token is about four characters.
 
-| GPU and model | Stock PyTorch limit | With osmose | Peak GPU memory |
-|---------------+---------------------+-------------+-----------------|
-| 8 GB RTX 3060 Ti, Qwen2.5-7B, 4-bit QLoRA | crashes at 2,048 tokens | 131,072 tokens | 7.08 GiB |
-| 8 GB RTX 3060 Ti, Qwen2.5-7B, 4-bit QLoRA, v2 tiling | crashes at 2,048 tokens | 524,288 tokens (one-layer trace) | 6.356 GiB |
-| 8 GB RTX 3060 Ti, Qwen2.5-1.5B, bf16 LoRA | crashes at 4,096 tokens | 262,144 tokens | 7.27 GiB |
-| One H200, 30B model, LoRA | crashes at 65,536 tokens | 524,288 tokens | 119.22 GiB |
+| On one 8 GB card | Stock PyTorch | With osmose |
+|------------------+---------------+-------------|
+| Longest text in one training step | 2,048 tokens, a few pages | 262,144 tokens, about a million characters |
+| One step at 4,096 tokens | out of memory | 6.11 s |
+| GPU memory at the longest length | 6.60 GiB | 6.48 GiB |
+| Speed at 2,048 tokens | 1,754 tokens a second | 684 tokens a second |
+| Speed at 262,144 tokens | cannot run | 163 tokens a second |
+| Gradients | the reference | the same, within 4e-7 in 32-bit floats |
 
-One GPU, one process, no cluster. 262,144 tokens is about a million characters, enough to hold 96.99% of real coding-agent sessions whole. Every number here has a receipt further down.
+128 times more text on the same card. The price is speed: where stock fits, stock is faster.
 
-* Quickstart
+262,144 tokens holds 96.99% of real coding-agent sessions whole; 2,048 tokens holds 17.02%. The same card also trains a 7B model (4-bit QLoRA) on 131,072 tokens where stock stops at 1,024, and one H200 trains a 30B model on 524,288 tokens where stock runs out of memory at 65,536.
+
+Receipt: [[file:benchmarks/crossover_8gb.json][crossover_8gb.json]]. The gradient row was measured on a small test model ([[file:benchmarks/bf16_parity.json][bf16_parity.json]]). Every other number has a receipt under Full results.
+
+* Try it in one command
 
 #+BEGIN_SRC sh
-pip install -e ".[hf]"
+pip install -e ".[test]" && pytest
 #+END_SRC
+
+Run it from the repository root. It needs no GPU and downloads no model: the tests build small models on your CPU and check osmose's gradients against stock PyTorch. Once the packages are installed they finish in 10 to 20 seconds on a laptop.
+
+Then put it in your own training loop:
 
 #+BEGIN_SRC python
 import osmose
@@ -37,21 +47,32 @@ print(metrics.loss, metrics.peak_vram_gib)
 
 =engine.step= replaces your forward and backward pass. Your model, optimizer and data stay as they are. A complete script is under Python below.
 
+** What you need
+
+- Python 3.10 or newer and PyTorch 2.5 or newer.
+- For real training: one NVIDIA GPU and a Llama, Qwen2 or Qwen3 style model, with =transformers= 4.50 or newer and =peft= 0.14 or newer (=pip install -e ".[hf]"=). 4-bit QLoRA also needs =bitsandbytes=.
+- Room off the GPU: about 11 GiB of free RAM for 262,144 tokens on the 1.5B model. Or pass =nvme_dir= to use an SSD instead: 131,072 tokens on the 7B model took a 24.50 GiB scratch file, deleted on exit.
+
+** What it will not do
+
+- Shrink the model. The weights have to fit on the card first, which is what LoRA and 4-bit QLoRA are for. osmose removes the other wall: the working memory that grows with every token.
+- Beat stock at short lengths. At 2,048 tokens stock takes 1.17 s a step and osmose 2.99 s.
+- Make a long step quick. One 262,144-token step takes about 27 minutes on the 8 GB card.
+- Batch. It trains one sequence per step, with no padding inside it.
+
 * How it works, in plain words
 
 A GPU is a tiny desk. Training on a long document means spreading every page across that desk, once for every layer of the model. An 8 GB card runs out of room after a few pages.
 
-Frontier labs fix this by renting a bigger room: clusters of GPUs costing around 250,000 USD that split one sequence across many cards (Ring Attention, context parallelism). A solo developer or a small team with one GPU is locked out at 2K to 4K tokens.
+Big labs fix this by renting a bigger room: a cluster that splits one document across many GPUs. With one GPU you stay stuck at a few pages.
 
-osmose is a silent assistant sitting beside your tiny desk. The pages you are not reading right now go on a cheap shelf: the ordinary RAM in your computer, and your SSD when RAM runs short. While the GPU is busy with attention for one layer, the assistant slides the next layer's page over. Attention takes longer and longer as the document grows, much faster than the page grows, so past a short length the assistant is always done before you look up. On an 8 GB RTX 3060 Ti the GPU spent about 98% of the copy time computing instead of waiting.
+osmose is a silent assistant sitting beside your tiny desk. The pages you are not reading right now go on a cheap shelf: the ordinary RAM in your computer, and your SSD when RAM runs short. While the GPU is busy with one layer, the assistant slides the next layer's page over.
 
-** The honest boundary
+The trick is timing. The GPU's work on a layer grows much faster than the page does as the document gets longer, so past a short length the assistant is always done before you look up. On the 8 GB card the GPU spent about 98% of the copy time computing instead of waiting.
 
-osmose does *not* shrink a model. It will not fit a 500B model's weights onto an 8 GB card.
+Nothing is estimated. The pages come back exactly as they left, and the gradients match stock PyTorch to within rounding.
 
-Training memory has two parts: the weights (the model itself) and the scratchpad (activations, the working memory that grows with every token). Once your model's weights fit on the card, for example with LoRA or 4-bit QLoRA, osmose removes the scratchpad wall, by quietly streaming activations to RAM and SSD while the GPU is busy calculating attention.
-
-Two more things to know. Long sequences still take time: one 262,144-token step takes 1,614 s on the 8 GB card. And at short lengths, where stock PyTorch already fits, stock is faster.
+Everything below is for readers who want the receipts, the math and the internals.
 
 * Full results
 
@@ -67,7 +88,7 @@ One process, batch 1, no context parallelism. On the same cards stock PyTorch wi
 
 ** Flat-VRAM sequence tiling (osmose v2)
 
-Passing =tile_tokens=16384= switches from v1 (full-sequence head chunking) to v2 (layer-major outer, tile-minor inner sequence tiling with online log-sum-exp forward and deterministic KV-outer fp32 backward). Peak GPU activation memory becomes O(1) in sequence length: only one tile of Q, K, V and 1,024-token LM-head logits live on the GPU at a time, while pinned host staging stays fixed at 0.376 GiB. =preflight_budget(model, seq_len, tile_tokens, nvme_dir)= checks host RAM and disk headroom before allocating.
+Passing =tile_tokens=16384= turns on v2, which cuts attention into tiles along the sequence too, so only one tile and 1,024 tokens of LM-head logits are on the GPU at a time. GPU memory then stops growing with length, and pinned host staging stays fixed (0.376 GiB on the 1.5B model, 0.878 GiB on the 7B). The mechanics are item 6 of Under the hood. =preflight_budget(model, seq_len, tile_tokens, nvme_dir)= checks host RAM and disk headroom before allocating.
 
 | GPU and model | Tokens | Scope (honest label) | Peak GPU memory | Pinned host RAM | PCIe stall | Copy time hidden | Measured time (extrapolated 28-layer) |
 |---------------+--------+----------------------+-----------------+-----------------+------------+------------------+---------------------------------------|
