@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -416,8 +417,16 @@ def test_repository_text_is_clean():
     assert not (ROOT / "README.md").exists()
     readme = (ROOT / "README.org").read_text()
     assert readme.startswith("#+BEGIN_CENTER\n/Teaching a tiny desk to hold a whole library without slowing down./\n#+END_CENTER\n#+TITLE: osmose\n")
-    for p in ROOT.rglob("*"):
-        if p.is_file() and ".git" not in p.parts and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts and p.suffix != ".pyc":
+    tracked: list[Path] | None = None
+    if (ROOT / ".git").exists():
+        proc = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, check=False)
+        if proc.returncode == 0:
+            tracked = [ROOT / rel.decode("utf-8") for rel in proc.stdout.split(b"\x00") if rel]
+    if tracked is None:
+        skip = {".git", ".venv", "venv", "__pycache__", ".pytest_cache"}
+        tracked = [p for p in ROOT.rglob("*") if not (skip & set(p.parts))]
+    for p in tracked:
+        if p.is_file() and p.suffix != ".pyc":
             text = p.read_text(errors="replace")
             assert "\u2014" not in text, p
             assert "/" + "Users/" not in text and "/" + "home/" not in text, p
